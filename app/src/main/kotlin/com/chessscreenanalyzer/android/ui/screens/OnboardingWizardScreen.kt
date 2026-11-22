@@ -164,14 +164,25 @@ fun OnboardingWizardScreen(
                 onAction = actions.onRequestBatteryExemption,
             )
 
+            val a11yGranted = perms.accessibilityEnabled || perms.accessibilityEnabledInSettings
+            val a11yActionLabel = when {
+                perms.accessibilityEnabled -> "Connected"
+                perms.accessibilityEnabledInSettings -> "Enabled (binding…)"
+                else -> "Open Accessibility"
+            }
+            val a11yDesc = if (!perms.accessibilityEnabled && perms.accessibilityEnabledInSettings) {
+                "Enabled in Android Settings — waiting for OS bind. Overlay Mode works 100% WITHOUT Accessibility permission."
+            } else {
+                "Overlay Mode works 100% WITHOUT Accessibility permission. Enable only if you want automated move tapping & promotion slot picking (zero UI tree reading)."
+            }
             WizardStepCard(
                 step = 4,
                 title = "Autoclick Accessibility (Optional)",
-                description = "Overlay Mode works 100% WITHOUT Accessibility permission. Enable only if you want automated move tapping & promotion slot picking (zero UI tree reading).",
+                description = a11yDesc,
                 icon = Icons.Rounded.AccessibilityNew,
-                granted = perms.accessibilityEnabled,
+                granted = a11yGranted,
                 optional = true,
-                actionLabel = if (perms.accessibilityEnabled) "Connected" else "Open Accessibility",
+                actionLabel = a11yActionLabel,
                 extraTip = guidance.restrictedSettingsTip,
                 secondaryActionLabel = "App Info (⋮)",
                 onSecondaryAction = actions.onOpenAppInfoSettings,

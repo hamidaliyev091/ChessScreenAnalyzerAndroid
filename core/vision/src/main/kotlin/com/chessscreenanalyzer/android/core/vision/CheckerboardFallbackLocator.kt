@@ -233,9 +233,14 @@ object CheckerboardFallbackLocator {
         minBoardSize: Int = 140,
         reader: FenifyBoardReader? = null,
         sourceIsBgr: Boolean = false,
+        passiveMode: Boolean = false,
     ): YoloDetectionResult? {
         val minDim = min(imgWidth, imgHeight)
-        val effMinSize = min(minBoardSize, (minDim * 0.24f).toInt()).coerceAtLeast(96)
+        val effMinSize = if (passiveMode) {
+            max(minBoardSize, (minDim * 0.45f).toInt())
+        } else {
+            min(minBoardSize, (minDim * 0.24f).toInt()).coerceAtLeast(96)
+        }
         if (minDim < effMinSize) return null
         val t0 = System.nanoTime()
 
@@ -362,15 +367,30 @@ object CheckerboardFallbackLocator {
                     }
                     val parityFrac = agreed.toFloat() / pairs.toFloat()
 
-                    var varSum = 0f
+                    var allVarSum = 0f
+                    var midEvenSum = 0f
+                    var midOddSum = 0f
+                    var midVarSum = 0f
+                    for (r in 2..5) {
+                        for (c in 0 until 8) {
+                            if ((r + c) % 2 == 0) midEvenSum += tileMeans[r * 8 + c] else midOddSum += tileMeans[r * 8 + c]
+                        }
+                    }
+                    val midMeanEven = midEvenSum / 16f
+                    val midMeanOdd = midOddSum / 16f
                     for (r in 0 until 8) {
                         for (c in 0 until 8) {
                             val clsMean = if ((r + c) % 2 == 0) meanEven else meanOdd
                             val d = tileMeans[r * 8 + c] - clsMean
-                            varSum += d * d
+                            allVarSum += d * d
+                            if (r in 2..5) {
+                                val midClsMean = if ((r + c) % 2 == 0) midMeanEven else midMeanOdd
+                                val dm = tileMeans[r * 8 + c] - midClsMean
+                                midVarSum += dm * dm
+                            }
                         }
                     }
-                    val withinStd = sqrt(varSum / 64f)
+                    val withinStd = 0.65f * sqrt(allVarSum / 64f) + 0.35f * sqrt(midVarSum / 32f)
                     val contrast = (abs(meanEven - meanOdd) / (withinStd + 12f)).coerceIn(0f, 1f)
                     val tileFast = (0.68f * parityFrac + 0.32f * contrast - (withinStd / 56f).coerceIn(0f, 0.20f)).coerceIn(0f, 1f)
 
@@ -459,7 +479,7 @@ object CheckerboardFallbackLocator {
             val gridScore = scoreCheckerboard8x8(src, imgWidth, imgHeight, rowStride, pixelStride, evalRect, sourceIsBgr)
             if (gridScore < 0.45f) continue
 
-            var totalScore = gridScore
+            var totalScore = gridScore + 0.05f * (evalRect.width.toFloat() / minDim.toFloat())
             if (reader != null && reader.isReady()) {
                 val read = runCatching {
                     reader.readBoard(
@@ -475,7 +495,7 @@ object CheckerboardFallbackLocator {
                 }.getOrNull() ?: continue
                 val validPl = FenValidator.validatePlacement(read.pieceChars).isValid
                 val nonEmptyPieces = read.pieceChars.count { it != null }
-                val acceptable = validPl || (read.meanConfidence >= 0.58f && nonEmptyPieces in 2..36)
+                val acceptable = validPl || (read.meanConfidence >= 0.55f && nonEmptyPieces in 2..36)
                 if (!acceptable) {
                     if (gridScore >= 0.55f && gridScore > bestFallbackScore) {
                         bestFallbackScore = gridScore * 0.80f
@@ -483,7 +503,10 @@ object CheckerboardFallbackLocator {
                     }
                     continue
                 }
-                totalScore = gridScore * 0.50f + read.meanConfidence * 0.35f + (if (validPl) 0.15f else 0f)
+                totalScore = gridScore * 0.45f +
+                    read.meanConfidence * 0.35f +
+                    (if (validPl) 0.15f else 0f) +
+                    0.05f * (evalRect.width.toFloat() / minDim.toFloat())
             }
 
             if (totalScore > bestScore) {

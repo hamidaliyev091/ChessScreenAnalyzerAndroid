@@ -1428,7 +1428,7 @@ class AnalysisStateMachineTest {
     }
 
     @Test
-    fun `OPPONENT_CLOCK_ACTIVE blocks autoclick even on forced white-to-move FEN`() = runTest {
+    fun `stale OPPONENT_CLOCK_ACTIVE does not deadlock clicking on confirmed white-to-move FEN`() = runTest {
         val forcedWhiteFen = "6r1/8/p4R2/Pp5k/8/2P1K3/5P2/8 w - - 0 1"
         val tracker = ScriptedTracker()
         val dispatcher = FakeMoveDispatcher()
@@ -1466,10 +1466,10 @@ class AnalysisStateMachineTest {
         sm.setAutoclickArmed(true)
         sm.processPendingCommands()
         sm.stepOnce() // DETECTED_MOVE -> ANALYZING
-        sm.stepOnce() // ANALYZING -> blocked back to IDLE (never enters CLICKING!)
+        sm.stepOnce() // ANALYZING -> CLICKING (never deadlocked by clock hint)
+        sm.stepOnce() // CLICKING -> executes move
 
-        assertEquals(MachineState.IDLE, sm.state.value)
-        assertTrue(dispatcher.executedMoves.isEmpty())
+        assertEquals(listOf("f6a6"), dispatcher.executedMoves.map { it.first })
     }
 
     @Test
@@ -1709,5 +1709,129 @@ class AnalysisStateMachineTest {
             "Single-frame flicker must NOT cancel analysis as premove",
             sm.logs.value.any { it.contains("Premove detected during analysis") },
         )
+    }
+
+    @Test
+    fun `ownAppInForeground suppresses capture and repeated Detect reopens YOLO cleanly`() = runTest {
+        var yoloAvailable = true
+        var yoloRuns = 0
+        var yoloClosed = 0
+        val yoloBackend = object : YoloLocatorBackend {
+            override val providerName: String = "XNNPACK"
+            override fun isAvailable(): Boolean = yoloAvailable
+            override fun run(inputTensor: FloatBuffer): YoloRawOutput {
+                yoloRuns++
+                // 17 x 32 with box at (300, 300, 400, 400) inside 600x600
+                val cols = 32
+                val flat = FloatArray(17 * cols)
+                // 600x600 -> scale = 640/600 = 1.0667, padTop=0, padLeft=0 -> normalized in 640 = coord/600
+                flat[0 * cols + 0] = 300f / 600f
+                flat[1 * cols + 0] = 300f / 600f
+                flat[2 * cols + 0] = 400f / 600f
+                flat[3 * cols + 0] = 400f / 600f
+                flat[4 * cols + 0] = 0.95f
+                return YoloRawOutput(flat, 17, cols)
+            }
+            override fun close() {
+                yoloClosed++
+                // Session file remains on disk even after close()!
+                yoloAvailable = true
+            }
+        }
+        val locator = YoloBoardLocator(yoloBackend)
+        val tracker = ScriptedTracker().apply {
+            enqueueFen(START_FEN, AFTER_E4_FEN, START_FEN)
+        }
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame(600, 600))
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            trackerPort = tracker,
+            yoloLocator = locator,
+            enginePort = FakeEnginePort(bestMove = "e2e4"),
+            initialConfig = ChessConfig(
+                mode = AppMode.OVERLAY,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                stabilityFrames = 1,
+                delaySeconds = 0f,
+            ),
+            gateIdleOnFrameChange = false,
+            ioDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher,
+        )
+
+        // While own app is in foreground, Auto-Detect MUST skip and never lock own MiniBoard
+        sm.setOwnAppForeground(true)
+        sm.autoDetectBoard()
+        sm.processPendingCommands()
+        assertNull(sm.boardRegion.value)
+        assertEquals(0, yoloRuns)
+
+        // User switches to chess app -> Detect runs cleanly, closes YOLO, and locks board
+        sm.setOwnAppForeground(false)
+        sm.autoDetectBoard()
+        sm.processPendingCommands()
+        assertNotNull(sm.boardRegion.value)
+        assertEquals(1, yoloRuns)
+        assertEquals(1, yoloClosed)
+
+        // Tap Detect again (repeated Detect) -> hard-resets tracker and re-runs YOLO cleanly!
+        sm.autoDetectBoard()
+        sm.processPendingCommands()
+        assertEquals(2, yoloRuns)
+        assertEquals(2, yoloClosed)
+        assertTrue(tracker.resetCalls >= 2)
+    }
+
+    @Test
+    fun `tracker auto-resets on new game starting position across 2 frames and plays 5+ moves`() = runTest {
+        // Real NeuralBoardTracker with 5-move Lichess sequence followed by fresh game START_FEN x2
+        val b = ChessBoard.startingPosition()
+        val f0 = b.fen()
+        b.pushUci("e2e4")
+        b.pushUci("e7e5")
+        val f2 = b.fen()
+        b.pushUci("g1f3")
+        b.pushUci("b8c6")
+        val f4 = b.fen()
+        b.pushUci("f1b5")
+        b.pushUci("a7a6")
+        val f6 = b.fen()
+
+        val reader = FenifyBoardReader(
+            FakeBoardReaderBackend(listOf(f0, f2, f4, f6, START_FEN, START_FEN)),
+        )
+        val tracker = NeuralBoardTracker(BoardOrientation.WHITE_BOTTOM, "w", reader)
+        val buf = solidRgbaFrame().buffer
+
+        assertEquals(f0, tracker.detect(buf, 600, 600, 2400, 4, TEST_REGION))
+        assertEquals(f2, tracker.detect(buf, 600, 600, 2400, 4, TEST_REGION))
+        assertEquals(f4, tracker.detect(buf, 600, 600, 2400, 4, TEST_REGION))
+        assertEquals(f6, tracker.detect(buf, 600, 600, 2400, 4, TEST_REGION))
+
+        // Starting new game cleanly across 2 frames resets fullmove to 1
+        assertNull(tracker.detect(buf, 600, 600, 2400, 4, TEST_REGION))
+        val resetFen = tracker.detect(buf, 600, 600, 2400, 4, TEST_REGION)!!
+        assertEquals(START_FEN, resetFen)
+    }
+
+    private class FakeBoardReaderBackend(
+        private val fens: List<String>,
+    ) : BoardReaderBackend {
+        private val q = ArrayDeque(fens)
+        override val providerName: String = "XNNPACK"
+        override fun isReady(): Boolean = true
+        override fun run(inputTensor: FloatBuffer): FloatArray {
+            val fen = if (q.size > 1) q.removeFirst() else q.first()
+            val pieces = FenValidator.parseFenPlacement(fen)!!
+            val out = FloatArray(64 * 13) { 1e-4f }
+            for (r in 0 until 8) {
+                for (c in 0 until 8) {
+                    val sq = (7 - r) * 8 + c
+                    val ch = pieces[r * 8 + c]
+                    val clsId = FenifyBoardReader.READER_CLASSES.indexOf(ch)
+                    out[sq * 13 + clsId] = 0.99f
+                }
+            }
+            return out
+        }
     }
 }

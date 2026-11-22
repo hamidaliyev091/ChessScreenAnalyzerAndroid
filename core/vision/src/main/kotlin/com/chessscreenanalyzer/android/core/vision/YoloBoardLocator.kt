@@ -131,8 +131,14 @@ class YoloBoardLocator(
         minBoardSize: Int = DEFAULT_MIN_BOARD_SIZE,
         topK: Int = DEFAULT_TOP_K,
         sourceIsBgr: Boolean = false,
+        passiveMode: Boolean = false,
     ): List<YoloCandidate> {
         if (min(imgWidth, imgHeight) < 120 || !backend.isAvailable()) return emptyList()
+        val effMinBoardSize = if (passiveMode) {
+            max(minBoardSize, (min(imgWidth, imgHeight) * 0.45f).toInt())
+        } else {
+            min(minBoardSize, (min(imgWidth, imgHeight) * 0.25f).toInt()).coerceAtLeast(96)
+        }
 
         val prep = VisionPreprocessor.prepareYoloTensor(
             rgba = rgba,
@@ -159,7 +165,7 @@ class YoloBoardLocator(
             prep = prep,
             excludeRects = excludeRects,
             confThresh = confThresh,
-            minBoardSize = minBoardSize,
+            minBoardSize = effMinBoardSize,
             topK = topK,
         )
     }
@@ -175,6 +181,7 @@ class YoloBoardLocator(
         minBoardSize: Int = DEFAULT_MIN_BOARD_SIZE,
         reader: FenifyBoardReader? = null,
         sourceIsBgr: Boolean = false,
+        passiveMode: Boolean = false,
     ): YoloDetectionResult? {
         val candidates = locateBoardCandidates(
             rgba = rgba,
@@ -186,13 +193,28 @@ class YoloBoardLocator(
             confThresh = confThresh,
             minBoardSize = minBoardSize,
             sourceIsBgr = sourceIsBgr,
+            passiveMode = passiveMode,
         )
 
+        val minDim = min(imgWidth, imgHeight).coerceAtLeast(1)
+        val effMinBoardSize = if (passiveMode) {
+            max(minBoardSize, (minDim * 0.45f).toInt())
+        } else {
+            min(minBoardSize, (minDim * 0.25f).toInt()).coerceAtLeast(96)
+        }
         var bestBox: ScreenRect? = null
         var bestRank = -1.0f
-        var bestLowPieceConfHint = false
+        var bestGridScore = 0f
+        var bestMeanConf = -1f
+        var bestPieceCount = -1
+        var bestValidPlacement = false
+
         var bestFallbackBox: ScreenRect? = null
         var bestFallbackRank = -1.0f
+        var bestFallbackGridScore = 0f
+        var bestFallbackMeanConf = -1f
+        var bestFallbackPieceCount = -1
+        var bestFallbackValidPlacement = false
         val edgeTol = max(8, (imgWidth * 0.045f).toInt())
 
         for ((rawBox, yoloConf) in candidates) {
@@ -208,7 +230,7 @@ class YoloBoardLocator(
                     rowStride = rowStride,
                     pixelStride = pixelStride,
                     candidate = box,
-                    effMin = minBoardSize,
+                    effMin = effMinBoardSize,
                     sourceIsBgr = sourceIsBgr,
                 )
                 if (SobelBoardSnapper.boxIoU(box, snapped) >= 0.62f &&
@@ -228,11 +250,16 @@ class YoloBoardLocator(
                 sourceIsBgr = sourceIsBgr,
             )
 
+            val sizeBonus = 0.06f * (box.width.toFloat() / minDim.toFloat())
             var rank = if (gridScore >= 0.40f) {
-                max(yoloConf, yoloConf * 0.70f + gridScore * 0.30f)
+                max(yoloConf, yoloConf * 0.70f + gridScore * 0.30f) + sizeBonus
             } else {
-                yoloConf
+                yoloConf + sizeBonus
             }
+            var readMeanConf = -1f
+            var readPieces = -1
+            var readValidPl = false
+
             if (reader != null && reader.isReady()) {
                 val read = runCatching {
                     reader.readBoard(
@@ -245,55 +272,81 @@ class YoloBoardLocator(
                         orientation = BoardOrientation.AUTO,
                         sourceIsBgr = sourceIsBgr,
                     )
-                }.getOrNull() ?: continue
-                val validPl = FenValidator.validatePlacement(read.pieceChars).isValid
-                val nonEmptyPieces = read.pieceChars.count { it != null }
-                val acceptable = validPl ||
-                    read.meanConfidence >= 0.70f ||
-                    (read.meanConfidence >= 0.58f && nonEmptyPieces in 0..36 && gridScore >= 0.42f)
-                if (!acceptable) {
-                    if (gridScore >= 0.55f || yoloConf >= 0.65f) {
-                        val fbRank = max(yoloConf * 0.60f + gridScore * 0.30f, gridScore * 0.75f)
+                }.getOrNull()
+                if (read == null) {
+                    if (yoloConf >= 0.25f || gridScore >= 0.45f) {
+                        val fbRank = max(yoloConf * 0.70f + gridScore * 0.30f, gridScore * 0.75f) + sizeBonus
                         if (fbRank > bestFallbackRank) {
                             bestFallbackRank = fbRank
                             bestFallbackBox = box
+                            bestFallbackGridScore = gridScore
+                        }
+                    }
+                    continue
+                }
+                readMeanConf = read.meanConfidence
+                readPieces = read.pieceChars.count { it != null }
+                readValidPl = FenValidator.validatePlacement(read.pieceChars).isValid
+                val acceptable = readValidPl ||
+                    readMeanConf >= 0.55f ||
+                    (readPieces in 0..36 && gridScore >= 0.40f && readMeanConf >= 0.45f)
+                if (!acceptable) {
+                    if (yoloConf >= 0.25f || gridScore >= 0.45f) {
+                        val fbRank = max(yoloConf * 0.60f + gridScore * 0.30f, gridScore * 0.75f) + sizeBonus
+                        if (fbRank > bestFallbackRank) {
+                            bestFallbackRank = fbRank
+                            bestFallbackBox = box
+                            bestFallbackGridScore = gridScore
+                            bestFallbackMeanConf = readMeanConf
+                            bestFallbackPieceCount = readPieces
+                            bestFallbackValidPlacement = readValidPl
                         }
                     }
                     continue
                 }
                 rank = max(
-                    yoloConf * (0.45f + 0.55f * read.meanConfidence) + (if (validPl) 0.25f else 0.0f),
-                    yoloConf * 0.35f + gridScore * 0.25f + read.meanConfidence * 0.25f + (if (validPl) 0.15f else 0.0f),
-                )
+                    yoloConf * (0.45f + 0.55f * readMeanConf) + (if (readValidPl) 0.25f else 0.0f),
+                    yoloConf * 0.35f + gridScore * 0.25f + readMeanConf * 0.25f + (if (readValidPl) 0.15f else 0.0f),
+                ) + sizeBonus
             }
 
             if (rank > bestRank) {
                 bestRank = rank
                 bestBox = box
-                bestLowPieceConfHint = false
+                bestGridScore = gridScore
+                bestMeanConf = readMeanConf
+                bestPieceCount = readPieces
+                bestValidPlacement = readValidPl
             }
         }
 
+        // Never let CheckerboardFallbackLocator override a valid YOLO candidate; use low-conf YOLO box if available
+        var lowPieceHint = false
         if (bestBox == null && bestFallbackBox != null) {
             bestBox = bestFallbackBox
             bestRank = bestFallbackRank
-            bestLowPieceConfHint = true
+            bestGridScore = bestFallbackGridScore
+            bestMeanConf = bestFallbackMeanConf
+            bestPieceCount = bestFallbackPieceCount
+            bestValidPlacement = bestFallbackValidPlacement
+            lowPieceHint = true
         }
 
         val chosen = bestBox
         if (chosen != null) {
             val score = min(1.0f, bestRank)
-            lastDiagnosticMessage = "Detect: YOLO=${candidates.size} cands, locked=${chosen.left},${chosen.top},${chosen.width}x${chosen.height} score=${"%.2f".format(score)} provider=${backend.providerName}${if (bestLowPieceConfHint) " [low-piece-conf]" else ""}"
+            val confStr = if (bestMeanConf >= 0f) "%.2f".format(bestMeanConf) else "n/a"
+            lastDiagnosticMessage = "Detect: source=YOLO rect=(${chosen.left},${chosen.top},${chosen.width},${chosen.height}) yoloCands=${candidates.size} score=${"%.2f".format(score)} grid=${"%.2f".format(bestGridScore)} meanConf=$confStr pieces=$bestPieceCount valid=$bestValidPlacement provider=${backend.providerName}"
             return YoloDetectionResult(
                 rect = chosen,
                 score = score,
                 latencyMs = lastLatencyMs,
                 provider = backend.providerName,
-                lowPieceConfidenceHint = bestLowPieceConfHint,
+                lowPieceConfidenceHint = lowPieceHint,
             )
         }
 
-        // Universal 8x8 checkerboard fallback when YOLO finds 0 accepted candidates
+        // Universal 8x8 checkerboard fallback only when YOLO yielded zero usable candidates
         val fallback = CheckerboardFallbackLocator.locateBoardFallback(
             rgba = rgba,
             imgWidth = imgWidth,
@@ -304,13 +357,15 @@ class YoloBoardLocator(
             minBoardSize = minBoardSize,
             reader = reader,
             sourceIsBgr = sourceIsBgr,
+            passiveMode = passiveMode,
         )
         if (fallback != null) {
-            lastDiagnosticMessage = "Detect: YOLO=${candidates.size} cands, FallbackGrid=${fallback.rect.left},${fallback.rect.top},${fallback.rect.width}x${fallback.rect.height} score=${"%.2f".format(fallback.score)}"
+            val fr = fallback.rect
+            lastDiagnosticMessage = "Detect: source=Fallback rect=(${fr.left},${fr.top},${fr.width},${fr.height}) yoloCands=${candidates.size} score=${"%.2f".format(fallback.score)} lowPieceConf=${fallback.lowPieceConfidenceHint}"
             return fallback
         }
 
-        lastDiagnosticMessage = "Detect: YOLO=${candidates.size} cands, FallbackGrid=none (no valid 8x8 board found)"
+        lastDiagnosticMessage = "Detect: source=NONE yoloCands=${candidates.size} (no valid 8x8 board found, passive=$passiveMode)"
         return null
     }
 

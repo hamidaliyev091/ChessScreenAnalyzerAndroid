@@ -16,6 +16,7 @@ data class PermissionReadiness(
     val overlayGranted: Boolean = false,
     val batteryUnrestricted: Boolean = false,
     val accessibilityEnabled: Boolean = false,
+    val accessibilityEnabledInSettings: Boolean = false,
     val projectionActive: Boolean = false,
 ) {
     val coreOverlayReady: Boolean

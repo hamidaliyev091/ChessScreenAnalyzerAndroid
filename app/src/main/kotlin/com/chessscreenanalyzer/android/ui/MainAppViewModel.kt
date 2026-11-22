@@ -21,6 +21,7 @@ import com.chessscreenanalyzer.android.core.vision.ModelPreparationResult
 import com.chessscreenanalyzer.android.di.AppContainer
 import com.chessscreenanalyzer.android.platform.OemGuidanceProvider
 import com.chessscreenanalyzer.android.service.autoclick.AccessibilityBridge
+import com.chessscreenanalyzer.android.service.autoclick.AccessibilityStatusHelper
 import com.chessscreenanalyzer.android.ui.state.AppDestination
 import com.chessscreenanalyzer.android.ui.state.LogFilter
 import com.chessscreenanalyzer.android.ui.state.MainUiState
@@ -85,8 +86,10 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
         uiMeta,
     ) { core, runtime, platform, meta ->
         val (a11yConnected, modelPrep) = platform
+        val a11yInSettings = AccessibilityStatusHelper.isAccessibilityServiceEnabled(getApplication())
         val perms = meta.permissions.copy(
             accessibilityEnabled = a11yConnected,
+            accessibilityEnabledInSettings = a11yInSettings,
             projectionActive = runtime.captureActive,
         )
         val (modelsReady, missingFiles) = when (modelPrep) {
@@ -156,6 +159,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
         val overlayGranted = Settings.canDrawOverlays(ctx)
         val pm = ctx.getSystemService(PowerManager::class.java)
         val batteryExempt = pm?.isIgnoringBatteryOptimizations(ctx.packageName) ?: false
+        val a11yInSettings = AccessibilityStatusHelper.isAccessibilityServiceEnabled(ctx)
 
         uiMeta.update {
             it.copy(
@@ -164,6 +168,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
                     overlayGranted = overlayGranted,
                     batteryUnrestricted = batteryExempt,
                     accessibilityEnabled = AccessibilityBridge.isConnected.value,
+                    accessibilityEnabledInSettings = a11yInSettings,
                     projectionActive = container.capturePipeline.captureActive.value,
                 ),
             )
@@ -245,7 +250,19 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         container.ensureStateMachineRunning()
-        machine.autoDetectBoard()
+        machine.autoDetectBoard(passive = false)
+    }
+
+    fun autoDetectBoardAfterDelay(delayMs: Long = 350L) {
+        if (!container.capturePipeline.captureActive.value) {
+            showToast("Start Screen Capture first")
+            return
+        }
+        viewModelScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            container.ensureStateMachineRunning()
+            machine.autoDetectBoard(passive = false)
+        }
     }
 
     fun resync() {
@@ -260,8 +277,13 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
     fun toggleArm() {
         val armed = machine.telemetry.value.autoclickArmed
         if (!armed && !AccessibilityBridge.isConnected.value) {
-            showToast("Enable Autoclick Accessibility in Setup Wizard first (Overlay Mode needs no permission)")
-            navigate(AppDestination.ONBOARDING)
+            val enabledInSettings = AccessibilityStatusHelper.isAccessibilityServiceEnabled(getApplication())
+            if (enabledInSettings) {
+                showToast("Accessibility is enabled in Settings — waiting for Android to bind service")
+            } else {
+                showToast("Enable Autoclick Accessibility in Setup Wizard first (Overlay Mode needs no permission)")
+                navigate(AppDestination.ONBOARDING)
+            }
             return
         }
         machine.setAutoclickArmed(!armed)

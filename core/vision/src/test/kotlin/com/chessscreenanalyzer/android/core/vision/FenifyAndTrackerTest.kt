@@ -327,4 +327,58 @@ class FenifyAndTrackerTest {
         assertEquals("6k1/8/8/8/8/2q5/8/5RK1", rescued!!.substringBefore(' '))
         assertEquals("37", rescued.split(' ')[5])
     }
+
+    @Test
+    fun pieceColorVerifierNeverFlipsWhitePiecesOnLightCreamOrYellowHighlightedSquares() {
+        val imgSize = 400
+        val cell = imgSize / 8
+        // Standard White piece on light cream square (e4 = fenIdx 36 -> row 4, col 4 -> light) and on yellow highlight (d4 = fenIdx 35 -> dark)
+        val fen = "4k3/8/8/8/3PQ3/8/8/4K3 w - - 0 1"
+        val pieces = FenValidator.parseFenPlacement(fen)!!
+        val buf = ByteBuffer.allocateDirect(imgSize * imgSize * 4)
+        for (r in 0 until 8) {
+            for (c in 0 until 8) {
+                val idx = r * 8 + c
+                val isLight = (r + c) % 2 == 0
+                val isYellowHighlight = (r == 4 && c == 4) // e4 Queen highlighted in yellow-green
+                val bg = when {
+                    isYellowHighlight -> Triple(205, 210, 102)
+                    isLight -> Triple(238, 238, 210)
+                    else -> Triple(118, 150, 86)
+                }
+                val ch = pieces[idx]
+                val x0 = c * cell
+                val y0 = r * cell
+                for (py in y0 until y0 + cell) {
+                    val v = (py - y0).toFloat() / cell.toFloat()
+                    for (px in x0 until x0 + cell) {
+                        val u = (px - x0).toFloat() / cell.toFloat()
+                        val inOuterStroke = ch != null && u in 0.24f..0.76f && v in 0.22f..0.78f &&
+                            (u !in 0.34f..0.66f || v !in 0.34f..0.66f)
+                        val inInnerFill = ch != null && u in 0.34f..0.66f && v in 0.34f..0.66f
+                        val rgb = when {
+                            inInnerFill && ch!!.isUpperCase() -> Triple(246, 245, 240)
+                            inOuterStroke && ch!!.isUpperCase() -> Triple(42, 40, 38) // dark outline around White Neo piece
+                            inInnerFill && ch!!.isLowerCase() -> Triple(68, 66, 64)
+                            inOuterStroke && ch!!.isLowerCase() -> Triple(68, 66, 64)
+                            else -> bg
+                        }
+                        val off = (py * imgSize + px) * 4
+                        buf.put(off, rgb.first.toByte())
+                        buf.put(off + 1, rgb.second.toByte())
+                        buf.put(off + 2, rgb.third.toByte())
+                        buf.put(off + 3, 255.toByte())
+                    }
+                }
+            }
+        }
+        buf.rewind()
+
+        val read = FenifyBoardReader(FakeBoardReaderBackend(listOf(fen)))
+            .readBoard(buf, imgSize, imgSize, imgSize * 4, 4, ScreenRect(0, 0, imgSize, imgSize), BoardOrientation.WHITE_BOTTOM)!!
+        assertEquals('P', read.pieceChars[4 * 8 + 3])
+        assertEquals('Q', read.pieceChars[4 * 8 + 4])
+        assertEquals('K', read.pieceChars[7 * 8 + 4])
+        assertEquals('k', read.pieceChars[0 * 8 + 4])
+    }
 }

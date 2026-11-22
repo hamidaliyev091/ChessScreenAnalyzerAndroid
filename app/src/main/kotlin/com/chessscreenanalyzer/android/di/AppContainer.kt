@@ -194,6 +194,9 @@ class AppContainer(context: Context) {
 
     fun setAppInForeground(inForeground: Boolean) {
         appInForeground = inForeground
+        if (::stateMachine.isInitialized) {
+            stateMachine.setOwnAppForeground(inForeground)
+        }
         syncHudPillVisibility()
         if (!inForeground && capturePipeline.captureActive.value && !singleAppProbeDoneForSession) {
             appScope.launch {

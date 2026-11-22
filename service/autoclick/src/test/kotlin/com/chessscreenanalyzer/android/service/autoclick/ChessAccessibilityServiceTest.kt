@@ -172,6 +172,33 @@ class ChessAccessibilityServiceTest {
         controller.destroy()
     }
 
+    @Test
+    fun accessibilityStatusHelperMatchesBothShortAndFullComponentNames() {
+        val pkg = "com.chessscreenanalyzer.android"
+        val cls = ChessAccessibilityService::class.java.name
+        assertTrue(
+            AccessibilityStatusHelper.isComponentEnabledInSetting(
+                "io.github.sds100.keymapper/.MyService:$pkg/.service.autoclick.ChessAccessibilityService",
+                pkg,
+                cls,
+            ),
+        )
+        assertTrue(
+            AccessibilityStatusHelper.isComponentEnabledInSetting(
+                "$pkg/$cls:com.anydesk.adcontrol/.AccService",
+                pkg,
+                cls,
+            ),
+        )
+        assertFalse(
+            AccessibilityStatusHelper.isComponentEnabledInSetting(
+                "com.other/.Service",
+                pkg,
+                cls,
+            ),
+        )
+    }
+
     private fun windowChangedEvent(packageName: String): AccessibilityEvent =
         AccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
             this.packageName = packageName

@@ -171,7 +171,8 @@ class MainActivity : ComponentActivity() {
                                     viewModel.showToast("Start Screen Capture first")
                                     launchScreenCaptureConsent()
                                 } else {
-                                    viewModel.autoDetectBoard()
+                                    moveTaskToBack(true)
+                                    viewModel.autoDetectBoardAfterDelay(350L)
                                 }
                             },
                             onResync = { viewModel.resync() },

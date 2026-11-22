@@ -66,6 +66,8 @@ object PieceColorVerifier {
         val cellH = safeCrop.height / 8.0f
 
         val fgLumas = FloatArray(64) { Float.NaN }
+        val brightNeutralWhiteFracs = FloatArray(64)
+        val darkBodyFracs = FloatArray(64)
         val validContrast = BooleanArray(64)
         val occupiedIndices = ArrayList<Int>(32)
 
@@ -106,11 +108,14 @@ object PieceColorVerifier {
             val bgR = medianOfPrefix(borderRs, bCnt)
             val bgG = medianOfPrefix(borderGs, bCnt)
             val bgB = medianOfPrefix(borderBs, bCnt)
+            val bgLuma = 0.299f * bgR + 0.587f * bgG + 0.114f * bgB
 
             val fgCandidates = FloatArray(64)
             val allDists = FloatArray(64)
             val allLumas = FloatArray(64)
             var fgCount = 0
+            var fgDarkCount = 0
+            var brightWhiteCount = 0
             var totalCount = 0
             var maxDist = 0f
 
@@ -126,33 +131,54 @@ object PieceColorVerifier {
                     val bv = (src.get(off + bOff).toInt() and 0xFF).toFloat()
                     val dist = abs(rv - bgR) + abs(gv - bgG) + abs(bv - bgB)
                     val luma = 0.299f * rv + 0.587f * gv + 0.114f * bv
+                    val chroma = max(rv, max(gv, bv)) - min(rv, min(gv, bv))
                     if (dist > maxDist) maxDist = dist
                     allDists[totalCount] = dist
                     allLumas[totalCount] = luma
                     totalCount++
-                    if (dist >= 36f) {
+
+                    val isBrightWhiteFill = luma >= 188f &&
+                        chroma <= 48f &&
+                        (bgLuma < 175f || dist >= 18f || luma > bgLuma + 4f)
+                    if (isBrightWhiteFill) {
+                        brightWhiteCount++
+                    }
+
+                    val includeFg = dist >= 28f ||
+                        isBrightWhiteFill ||
+                        (bgLuma >= 140f && luma <= 115f)
+                    if (includeFg) {
                         fgCandidates[fgCount++] = luma
+                        if (luma <= 115f) {
+                            fgDarkCount++
+                        }
                     }
                 }
             }
 
             if (totalCount == 0 || maxDist < 21f) continue
 
-            val robustLuma = if (fgCount >= 6) {
+            val brightWhiteFrac = brightWhiteCount.toFloat() / totalCount.toFloat()
+            val darkFrac: Float
+            val p65Luma = if (fgCount >= 6) {
                 fgCandidates.sort(0, fgCount)
-                val p40 = (fgCount * 0.40f).toInt().coerceIn(0, fgCount - 1)
-                fgCandidates[p40]
+                val p65 = (fgCount * 0.65f).toInt().coerceIn(0, fgCount - 1)
+                darkFrac = fgDarkCount.toFloat() / fgCount.toFloat()
+                fgCandidates[p65]
             } else {
                 // Take top 25% highest-distance interior pixels
                 val topN = max(2, totalCount / 4)
                 val indices = (0 until totalCount).sortedByDescending { allDists[it] }
                 val topLumas = FloatArray(topN) { i -> allLumas[indices[i]] }
                 topLumas.sort()
-                val p40 = (topN * 0.40f).toInt().coerceIn(0, topN - 1)
-                topLumas[p40]
+                val p65 = (topN * 0.65f).toInt().coerceIn(0, topN - 1)
+                darkFrac = topLumas.count { it <= 115f }.toFloat() / topN.toFloat()
+                topLumas[p65]
             }
 
-            fgLumas[fenIdx] = robustLuma
+            fgLumas[fenIdx] = p65Luma
+            brightNeutralWhiteFracs[fenIdx] = brightWhiteFrac
+            darkBodyFracs[fenIdx] = darkFrac
             validContrast[fenIdx] = true
         }
 
@@ -174,7 +200,7 @@ object PieceColorVerifier {
             if (l < minFg) minFg = l
             if (l > maxFg) maxFg = l
         }
-        if (maxFg - minFg < 35f) {
+        if (maxFg - minFg < 45f) {
             return ColorVerificationResult(
                 correctedPieces = pieceChars,
                 correctedScreenPieces = rawScreen,
@@ -206,7 +232,7 @@ object PieceColorVerifier {
 
         var blackCluster = if (blackCnt > 0) blackSum / blackCnt else minFg
         var whiteCluster = if (whiteCnt > 0) whiteSum / whiteCnt else maxFg
-        if (whiteCluster - blackCluster < 35f) {
+        if (whiteCluster - blackCluster < 45f) {
             blackCluster = minFg
             whiteCluster = maxFg
         }
@@ -232,7 +258,7 @@ object PieceColorVerifier {
         }
 
         val span = whiteCluster - blackCluster
-        if (span < 35f) {
+        if (span < 45f) {
             return ColorVerificationResult(
                 correctedPieces = pieceChars,
                 correctedScreenPieces = rawScreen,
@@ -263,13 +289,21 @@ object PieceColorVerifier {
             val allowKingFlip = isKing && ((ch == 'K' && whiteKingCount > 1) || (ch == 'k' && blackKingCount > 1))
 
             if (validContrast[idx]) {
-                val luma = fgLumas[idx]
+                val p65Luma = fgLumas[idx]
+                val brightFrac = brightNeutralWhiteFracs[idx]
+                val darkFrac = darkBodyFracs[idx]
                 val shouldFlipToBlack = ch.isUpperCase() &&
                     (!isKing || allowKingFlip) &&
-                    luma <= blackCluster + 0.34f * span
+                    p65Luma <= blackCluster + 0.28f * span &&
+                    p65Luma <= 118f &&
+                    darkFrac >= 0.45f &&
+                    brightFrac < 0.14f
                 val shouldFlipToWhite = ch.isLowerCase() &&
                     (!isKing || allowKingFlip) &&
-                    luma >= whiteCluster - 0.34f * span
+                    p65Luma >= whiteCluster - 0.28f * span &&
+                    p65Luma >= 182f &&
+                    brightFrac >= 0.26f &&
+                    darkFrac < 0.28f
 
                 if (shouldFlipToBlack) {
                     corrected[idx] = ch.lowercaseChar()
@@ -279,7 +313,7 @@ object PieceColorVerifier {
                     ambiguous.add(idx)
                 }
 
-                if (abs(luma - midLuma) <= 0.22f * span || oppProb >= 0.04f || ch == 'Q' || ch == 'q') {
+                if (abs(p65Luma - midLuma) <= 0.22f * span || oppProb >= 0.04f || ch == 'Q' || ch == 'q') {
                     ambiguous.add(idx)
                 }
             } else if (oppProb >= 0.04f || ch == 'Q' || ch == 'q') {

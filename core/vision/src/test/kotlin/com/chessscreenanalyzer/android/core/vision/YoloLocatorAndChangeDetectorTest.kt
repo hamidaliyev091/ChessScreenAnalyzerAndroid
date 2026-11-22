@@ -305,7 +305,7 @@ class YoloLocatorAndChangeDetectorTest {
         assertEquals("GridFallback", result!!.provider)
         val iou = SobelBoardSnapper.boxIoU(result.rect, trueBoard)
         assertTrue("Expected fallback IoU >= 0.96, got $iou (${result.rect})", iou >= 0.96f)
-        assertTrue(locator.lastDiagnosticMessage.contains("FallbackGrid="))
+        assertTrue(locator.lastDiagnosticMessage.contains("source=Fallback"))
     }
 
     @Test
@@ -389,5 +389,45 @@ class YoloLocatorAndChangeDetectorTest {
         assertNotNull("Must detect textured holiday 8x8 board", holidayRes)
         val holidayIou = SobelBoardSnapper.boxIoU(holidayRes!!.rect, holidayBoard)
         assertTrue("Expected textured holiday board IoU >= 0.94, got $holidayIou (${holidayRes.rect})", holidayIou >= 0.94f)
+    }
+
+    @Test
+    fun `YoloBoardLocator prioritizes valid YOLO candidate and passive mode ignores small home thumbnails`() {
+        val imgW = 1440
+        val imgH = 3168
+        // Draw a small 400x400 thumbnail card on home screen (27% of minDim < 45% passive threshold)
+        val thumb = ScreenRect(80, 420, 400, 400)
+        val rgba = ByteBuffer.allocateDirect(imgW * imgH * 4)
+        for (y in 0 until imgH) {
+            val rowOff = y * imgW * 4
+            for (x in 0 until imgW) {
+                val off = rowOff + x * 4
+                val inThumb = x in thumb.left until thumb.right && y in thumb.top until thumb.bottom
+                if (inThumb) {
+                    val r = ((y - thumb.top) * 8) / thumb.height
+                    val c = ((x - thumb.left) * 8) / thumb.width
+                    val light = (r + c) % 2 == 0
+                    rgba.put(off, (if (light) 238 else 118).toByte())
+                    rgba.put(off + 1, (if (light) 238 else 150).toByte())
+                    rgba.put(off + 2, (if (light) 210 else 86).toByte())
+                } else {
+                    rgba.put(off, 30.toByte())
+                    rgba.put(off + 1, 30.toByte())
+                    rgba.put(off + 2, 30.toByte())
+                }
+                rgba.put(off + 3, 255.toByte())
+            }
+        }
+        rgba.rewind()
+
+        // Passive auto-detect ignores the 400x400 thumbnail
+        val passiveLocator = YoloBoardLocator(FakeYoloBackend(emptyList()))
+        assertEquals(null, passiveLocator.locateBoard(rgba, imgW, imgH, imgW * 4, 4, passiveMode = true))
+
+        // Explicit manual Detect still finds the 400x400 thumbnail
+        val manualLocator = YoloBoardLocator(FakeYoloBackend(emptyList()))
+        val manualHit = manualLocator.locateBoard(rgba, imgW, imgH, imgW * 4, 4, passiveMode = false)
+        assertNotNull(manualHit)
+        assertTrue(SobelBoardSnapper.boxIoU(manualHit!!.rect, thumb) >= 0.90f)
     }
 }

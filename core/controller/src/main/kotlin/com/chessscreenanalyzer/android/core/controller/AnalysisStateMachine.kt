@@ -125,7 +125,7 @@ class AnalysisStateMachine(
         data class SetOrientation(val orientation: BoardOrientation) : FsmCommand
         data class SetAutoclickArmed(val armed: Boolean) : FsmCommand
         data object EmergencyAbort : FsmCommand
-        data class AutoDetectBoard(val excludeRects: List<ScreenRect>) : FsmCommand
+        data class AutoDetectBoard(val excludeRects: List<ScreenRect>, val passive: Boolean = false) : FsmCommand
         data object RequestRegionSelect : FsmCommand
         data class ApplyManualRegion(val rect: ScreenRect) : FsmCommand
         data object Resync : FsmCommand
@@ -207,9 +207,22 @@ class AnalysisStateMachine(
     private val emergencyAbortFlag = AtomicBoolean(false)
     private val clockDetector = ClockDetector()
     private var latestClockSnapshot: ClockSnapshot = ClockSnapshot()
+    private var latestClockUpdatedAtMs: Long = 0L
     @Volatile
     private var forcedClockSnapshotForTest: ClockSnapshot? = null
+    @Volatile
+    private var ownAppInForeground: Boolean = false
     private var transientIgnoreUntilMs: Long = 0L
+
+    fun setOwnAppForeground(inForeground: Boolean) {
+        val prev = ownAppInForeground
+        ownAppInForeground = inForeground
+        if (inForeground && !prev) {
+            pendingFen = null
+            pendingCount = 0
+        }
+        wake()
+    }
 
     fun setClockSnapshotForTest(snapshot: ClockSnapshot?) {
         forcedClockSnapshotForTest = snapshot
@@ -343,8 +356,8 @@ class AnalysisStateMachine(
         enqueue(FsmCommand.EmergencyAbort)
     }
 
-    fun autoDetectBoard(excludeRects: List<ScreenRect> = emptyList()) {
-        enqueue(FsmCommand.AutoDetectBoard(excludeRects.toList()))
+    fun autoDetectBoard(excludeRects: List<ScreenRect> = emptyList(), passive: Boolean = false) {
+        enqueue(FsmCommand.AutoDetectBoard(excludeRects.toList(), passive = passive))
     }
 
     fun requestRegionSelect() {
@@ -571,7 +584,19 @@ class AnalysisStateMachine(
             is FsmCommand.SetMode -> applyModeInternal(cmd.mode)
             is FsmCommand.SetOrientation -> applyOrientationInternal(cmd.orientation)
             is FsmCommand.SetAutoclickArmed -> applyArmedInternal(cmd.armed)
-            is FsmCommand.AutoDetectBoard -> runAutoDetectBoard(cmd.excludeRects)
+            is FsmCommand.AutoDetectBoard -> {
+                // Coalesce repeated Detect taps queued back-to-back into a single latest command
+                var latestCmd = cmd
+                while (true) {
+                    val peek = commandQueue.peek()
+                    if (peek is FsmCommand.AutoDetectBoard) {
+                        latestCmd = commandQueue.poll() as FsmCommand.AutoDetectBoard
+                    } else {
+                        break
+                    }
+                }
+                runAutoDetectBoard(latestCmd.excludeRects, passive = latestCmd.passive)
+            }
             is FsmCommand.RequestRegionSelect -> enterRegionSelect()
             is FsmCommand.ApplyManualRegion -> applyManualRegionInternal(cmd.rect)
             is FsmCommand.Resync -> runResync()
@@ -628,7 +653,7 @@ class AnalysisStateMachine(
             }
             val region = _boardRegion.value
             val tracker = effectiveTracker
-            if (isCaptureActive() && region != null && region.isValid && tracker != null) {
+            if (isCaptureActive() && !ownAppInForeground && region != null && region.isValid && tracker != null) {
                 val frame = captureCleanFrame(allowTempHide = false)
                 val freshFen = frame?.use { f -> tracker.detect(f, region) }
                 if (freshFen != null) {
@@ -705,14 +730,17 @@ class AnalysisStateMachine(
             val region = _boardRegion.value
             val tracker = effectiveTracker
             if (isCaptureActive() &&
+                !ownAppInForeground &&
                 region != null &&
                 region.isValid &&
                 tracker != null &&
-                currentState == MachineState.IDLE &&
-                (tracker.lastFen == null || wasLockedOrPaused)
+                currentState in setOf(MachineState.IDLE, MachineState.PAUSED, MachineState.SHOWING_OVERLAY)
             ) {
                 val frame = captureCleanFrame(allowTempHide = false)
-                val freshFen = frame?.use { f -> tracker.detect(f, region) }
+                val freshFen = frame?.use { f ->
+                    updateClockFromFrame(f, region)
+                    tracker.detect(f, region)
+                }
                 if (freshFen != null) {
                     lastStableFen = freshFen
                 }
@@ -1027,17 +1055,56 @@ class AnalysisStateMachine(
         }
     }
 
-    private suspend fun runAutoDetectBoard(excludeRects: List<ScreenRect>) {
+    private suspend fun runAutoDetectBoard(
+        excludeRects: List<ScreenRect>,
+        passive: Boolean = false,
+    ) {
         if (!isCaptureActive()) {
             appendLog("WARN", "Auto-detect ignored — Screen Capture is inactive")
             reportStatus("Start Screen Capture first")
             emitTelemetry(force = true)
             return
         }
-        appendLog("INFO", "Running automatic board detection...")
+        if (ownAppInForeground) {
+            appendLog("INFO", "Auto-detect skipped while own app is in foreground")
+            reportStatus("Switch to your chess app, then tap Detect")
+            emitTelemetry(force = true)
+            return
+        }
+
+        // Unconditional hard reset before re-detecting
+        cancelAnalysis()
+        paused = false
+        autoplayLocked = false
+        lowConfWarningActive = false
+        verifyRetries = 0
+        promoSlotRetries = 0
+        retryPromoSlotOnly = false
+        pendingPromotionMove = null
+        expectedFen = null
+        lastBestMoveUci = null
+        lastAnalysisResult = null
+        lastStableFen = null
+        lastBaseFen = null
+        lastAutoclickedFen = null
+        pendingFen = null
+        pendingCount = 0
+        detectionFailures = 0
+        lastArmedWaitingForOpponentAtMs = 0L
+        latestClockUpdatedAtMs = 0L
+        latestClockSnapshot = ClockSnapshot()
+        _boardRegion.value = null
+        effectiveTracker?.resetCalibration()
+        frameChangeDetector.reset()
+        clockDetector.reset()
+        clearOverlay()
+        overlayController?.setWarning(null, null)
+        transitionTo(MachineState.IDLE)
+
+        appendLog("INFO", "Running automatic board detection (passive=$passive)...")
         reportStatus("Auto-detecting chessboard...")
 
-        val frame = captureCleanFrame(allowTempHide = true)
+        val frame = frameSource?.acquireNextNonNullFrame(400L) ?: captureCleanFrame(allowTempHide = true)
         if (frame == null) {
             reportStatus("Auto-detect failed (capture unavailable)")
             emitTelemetry(force = true)
@@ -1063,6 +1130,7 @@ class AnalysisStateMachine(
                     excludeRects = excludeRects,
                     reader = boardReader,
                     sourceIsBgr = f.isBgr,
+                    passiveMode = passive,
                 )
             }.onFailure { exc ->
                 appendLog("ERROR", "Auto-detect locateBoard error: ${exc.message}")
@@ -1085,21 +1153,12 @@ class AnalysisStateMachine(
         if (detected.lowPieceConfidenceHint) {
             appendLog("WARN", NOVELTY_SPRITE_HINT)
             reportStatus(NOVELTY_SPRITE_HINT)
-            overlayController?.setWarning(NOVELTY_SPRITE_HINT, physRect)
+            overlayController?.flashBoardLocked(physRect, 1400L)
         } else {
             reportStatus("Detected board (${physRect.width}×${physRect.height} px)")
             overlayController?.flashBoardLocked(physRect, 1400L)
         }
 
-        detectionFailures = 0
-        autoplayLocked = false
-        lastAutoclickedFen = null
-        pendingFen = null
-        pendingCount = 0
-        effectiveTracker?.resetCalibration()
-        frameChangeDetector.reset()
-        cancelAnalysis()
-        clearOverlay()
         if (!attemptImmediateCalibrationOnLiveFrame(physRect)) {
             transitionTo(MachineState.CALIBRATE)
         }
@@ -1145,9 +1204,7 @@ class AnalysisStateMachine(
                 ?: tracker.lastFen
                 ?: lastStableFen
             if (detectedFen != null) {
-                val clockBlocks = config.adaptiveClockEnabled &&
-                    effectiveClockSnapshot().turnState == ClockTurnState.OPPONENT_CLOCK_ACTIVE
-                val effectiveFen = if (!clockBlocks && fenTurn(detectedFen) != ourColor) {
+                val effectiveFen = if (fenTurn(detectedFen) != ourColor) {
                     val overridden = forceFenTurn(detectedFen, ourColor)
                     if (overridden != null) {
                         tracker.forceSyncFen(overridden)
@@ -1225,6 +1282,11 @@ class AnalysisStateMachine(
             transitionTo(MachineState.IDLE)
             return
         }
+        if (ownAppInForeground) {
+            emitTelemetry()
+            sleepInterruptible(PAUSED_POLL_MS)
+            return
+        }
         val region = _boardRegion.value
         if (region == null || !region.isValid) {
             reportStatus("No board region set — tap Auto-Detect or Select Region")
@@ -1293,21 +1355,7 @@ class AnalysisStateMachine(
             return
         }
         detectionFailures++
-        val tracker = effectiveTracker
-        val lockedRegion = _boardRegion.value
-        if (detectionFailures == 2 &&
-            lockedRegion != null &&
-            lockedRegion.isValid &&
-            boardReader != null &&
-            tracker != null &&
-            (!tracker.calibrated || tracker.lastConfidence < config.confidenceThreshold)
-        ) {
-            appendLog("WARN", NOVELTY_SPRITE_HINT)
-            reportStatus(NOVELTY_SPRITE_HINT)
-            if (overlayEnabled) {
-                overlayController?.setWarning(NOVELTY_SPRITE_HINT, lockedRegion)
-            }
-        } else if (detectionFailures == 3) {
+        if (detectionFailures == 3) {
             reportStatus("No chessboard detected in selected region — click Select Region or Auto-Detect")
         } else if (detectionFailures >= CALIBRATE_MAX_FAILURES) {
             detectionFailures = 0
@@ -1325,7 +1373,7 @@ class AnalysisStateMachine(
         val tracker = effectiveTracker
         val region = _boardRegion.value
         val pollMs = computePollIntervalMs()
-        if (!isCaptureActive() || tracker == null || region == null || !region.isValid) {
+        if (!isCaptureActive() || ownAppInForeground || tracker == null || region == null || !region.isValid) {
             emitTelemetry()
             sleepInterruptible(pollMs)
             return
@@ -1430,6 +1478,9 @@ class AnalysisStateMachine(
             pendingCount = 0
             pendingFen = null
             detectionFailures++
+            if (detectionFailures >= 6) {
+                lastAutoclickedFen = null
+            }
             if (detectionFailures >= maxDetectionFailures) {
                 detectionFailures = 0
                 appendLog("WARN", "Detection failing for $maxDetectionFailures polls; board may be occluded")
@@ -1577,7 +1628,7 @@ class AnalysisStateMachine(
             }
 
             premoveCounter++
-            if (premoveCounter >= 5) {
+            if (!ownAppInForeground && premoveCounter >= 5) {
                 val changedPlacement = detectChangedPlacementDuringAnalysis()
                 if (changedPlacement != null) {
                     if (changedPlacement == premoveCandidatePlacement) {
@@ -1610,7 +1661,7 @@ class AnalysisStateMachine(
 
             if (!analysisDone) {
                 val budgetMs = thermalGovernor?.budgetFor(config)?.analysisTimeMs ?: config.analysisTimeMs
-                val timeoutMs = budgetMs * 3L + 10_000L
+                val timeoutMs = minOf(budgetMs * 3L + 5_000L, 15_000L).coerceAtLeast(6_000L)
                 if (monotonicNowMs() - analysisStartedAtMs > timeoutMs) {
                     appendLog("ERROR", "Engine analysis timed out (${timeoutMs}ms) – abandoning")
                     cancelAnalysis()
@@ -1767,7 +1818,7 @@ class AnalysisStateMachine(
             }
 
             // Mask-aware zero-idle-strobing monitoring during SHOWING_OVERLAY
-            val frame = frameSource?.acquireLatestFrame()
+            val frame = if (ownAppInForeground) null else frameSource?.acquireLatestFrame()
             if (frame != null) {
                 val strokes = overlay.currentOcclusionStrokes(region)
                 val eval = frame.use { f ->
@@ -1869,17 +1920,19 @@ class AnalysisStateMachine(
         // Slot-only promotion retry (never re-drag fromSq -> toSq while picker scrim is open)
         if (retryPromoSlotOnly && promotion != null) {
             retryPromoSlotOnly = false
-            val okSlot = dispatcher.clickPromotionSlot(
-                toSq = toSq,
-                promotion = promotion,
-                frameSource = frameSource,
-                reader = boardReader,
-                preBoardFen = lastBaseFen,
-                region = region,
-                orientation = resolvedOrientation,
-                config = config,
-                profileOverride = profileOverride,
-            )
+            val okSlot = withTimeoutOrNull(8_000L) {
+                dispatcher.clickPromotionSlot(
+                    toSq = toSq,
+                    promotion = promotion,
+                    frameSource = frameSource,
+                    reader = boardReader,
+                    preBoardFen = lastBaseFen,
+                    region = region,
+                    orientation = resolvedOrientation,
+                    config = config,
+                    profileOverride = profileOverride,
+                )
+            } ?: false
             if (okSlot) {
                 reportStatus("Retried promotion slot: $move")
                 transitionTo(MachineState.VERIFYING)
@@ -1929,18 +1982,20 @@ class AnalysisStateMachine(
             config
         }
 
-        val result = dispatcher.executeMove(
-            fromSq = fromSq,
-            toSq = toSq,
-            promotion = promotion,
-            frameSource = frameSource,
-            reader = boardReader,
-            preBoardFen = lastBaseFen,
-            region = region,
-            orientation = resolvedOrientation,
-            config = dispatchConfig,
-            profileOverride = profileOverride,
-        )
+        val result = withTimeoutOrNull(8_000L) {
+            dispatcher.executeMove(
+                fromSq = fromSq,
+                toSq = toSq,
+                promotion = promotion,
+                frameSource = frameSource,
+                reader = boardReader,
+                preBoardFen = lastBaseFen,
+                region = region,
+                orientation = resolvedOrientation,
+                config = dispatchConfig,
+                profileOverride = profileOverride,
+            )
+        } ?: MoveDispatchResult(MoveDispatchStatus.FAILED, didClickMove = false)
 
         when (result.status) {
             MoveDispatchStatus.LANDED_OR_CLICKED -> {
@@ -2181,10 +2236,7 @@ class AnalysisStateMachine(
 
         if (fenTurn(curFen) != ourColor) {
             val now = monotonicNowMs()
-            val clockBlocks = config.adaptiveClockEnabled &&
-                effectiveClockSnapshot().turnState == ClockTurnState.OPPONENT_CLOCK_ACTIVE
-            val isDoubleArmOverride = !clockBlocks &&
-                lastArmedWaitingForOpponentAtMs > 0L &&
+            val isDoubleArmOverride = lastArmedWaitingForOpponentAtMs > 0L &&
                 (now - lastArmedWaitingForOpponentAtMs) <= 3_000L
             val forcedFen = if (isDoubleArmOverride) forceFenTurn(curFen, ourColor) else null
             if (forcedFen != null) {
@@ -2555,24 +2607,29 @@ class AnalysisStateMachine(
         }
     }
 
-    private fun effectiveClockSnapshot(): ClockSnapshot =
-        if (config.adaptiveClockEnabled) {
-            forcedClockSnapshotForTest ?: latestClockSnapshot
-        } else {
-            ClockSnapshot()
+    private fun effectiveClockSnapshot(): ClockSnapshot {
+        if (!config.adaptiveClockEnabled) return ClockSnapshot()
+        forcedClockSnapshotForTest?.let { return it }
+        if (latestClockUpdatedAtMs <= 0L || (monotonicNowMs() - latestClockUpdatedAtMs) > 2_500L) {
+            return ClockSnapshot()
         }
+        return latestClockSnapshot
+    }
 
     private fun updateClockFromFrame(frame: CapturedFrame, region: ScreenRect) {
         if (!config.adaptiveClockEnabled) {
             latestClockSnapshot = ClockSnapshot()
+            latestClockUpdatedAtMs = 0L
             effectiveTracker?.setClockTurnHint(ClockTurnState.UNKNOWN)
             return
         }
         forcedClockSnapshotForTest?.let { forced ->
             latestClockSnapshot = forced
+            latestClockUpdatedAtMs = monotonicNowMs()
             effectiveTracker?.setClockTurnHint(forced.turnState)
             return
         }
+        val now = monotonicNowMs()
         val detected = clockDetector.detect(
             rgba = frame.buffer,
             imgWidth = frame.width,
@@ -2581,9 +2638,10 @@ class AnalysisStateMachine(
             pixelStride = frame.pixelStride,
             boardRect = region,
             sourceIsBgr = frame.isBgr,
-            nowMs = monotonicNowMs(),
+            nowMs = now,
         )
         latestClockSnapshot = detected
+        latestClockUpdatedAtMs = now
         effectiveTracker?.setClockTurnHint(detected.turnState)
     }
 
@@ -2599,10 +2657,6 @@ class AnalysisStateMachine(
     private fun canExecuteAutoclickMove(baseFen: String?, uciMove: String?): Boolean {
         if (baseFen == null || uciMove == null || uciMove.length < 4) return false
         if (fenTurn(baseFen) != ourColor) return false
-        val clockSnap = effectiveClockSnapshot()
-        if (config.adaptiveClockEnabled && clockSnap.turnState == ClockTurnState.OPPONENT_CLOCK_ACTIVE) {
-            return false
-        }
         val board = ChessBoard.fromFenOrNull(baseFen) ?: return false
         val legalMove = board.legalMoves().firstOrNull { it.toUci() == uciMove } ?: return false
         val fromPiece = board.pieceAt(legalMove.from) ?: return false

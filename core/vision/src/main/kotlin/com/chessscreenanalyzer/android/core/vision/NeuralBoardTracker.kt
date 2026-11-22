@@ -52,6 +52,7 @@ class NeuralBoardTracker(
     private var turnConfirmedByMove: Boolean = false
     private var pendingFlippedPlacement: String? = null
     private var pendingFlippedCount: Int = 0
+    private var pendingStartPosCount: Int = 0
 
     fun setClockTurnHint(state: ClockTurnState) {
         clockTurnHint = state
@@ -95,6 +96,7 @@ class NeuralBoardTracker(
         turnConfirmedByMove = false
         pendingFlippedPlacement = null
         pendingFlippedCount = 0
+        pendingStartPosCount = 0
         if (configuredOrientation != BoardOrientation.AUTO) {
             resolvedOrientation = configuredOrientation
         }
@@ -193,6 +195,22 @@ class NeuralBoardTracker(
             turnConfirmedByMove = false
             return lastFen
         }
+
+        // Auto-reset cleanly when a fresh game starting position is observed across 2 frames
+        if (currentBoard != null &&
+            placement == ChessBoard.STARTING_BOARD_FEN &&
+            currentBoard.boardFen() != ChessBoard.STARTING_BOARD_FEN &&
+            read.meanConfidence >= 0.80f
+        ) {
+            pendingStartPosCount++
+            if (pendingStartPosCount >= 2) {
+                pendingStartPosCount = 0
+                turnConfirmedByMove = false
+                return commitBoard(ChessBoard.startingPosition(), read.pieceChars)
+            }
+            return null
+        }
+        pendingStartPosCount = 0
 
         // Same placement as tracked board: never flip sideToMove on identical placement
         if (BoardDiffMatcher.placementMatchesBoard(read.pieceChars, currentBoard)) {
@@ -301,6 +319,7 @@ class NeuralBoardTracker(
         pendingJumpCount = 0
         pendingFlippedPlacement = null
         pendingFlippedCount = 0
+        pendingStartPosCount = 0
         return true
     }
 
