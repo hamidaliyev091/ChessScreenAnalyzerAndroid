@@ -100,8 +100,10 @@ class NeuralBoardTracker(
         pendingFlippedPlacement = null
         pendingFlippedCount = 0
         pendingStartPosCount = 0
-        if (configuredOrientation != BoardOrientation.AUTO) {
-            resolvedOrientation = configuredOrientation
+        resolvedOrientation = if (configuredOrientation != BoardOrientation.AUTO) {
+            configuredOrientation
+        } else {
+            BoardOrientation.WHITE_BOTTOM
         }
     }
 
@@ -159,10 +161,13 @@ class NeuralBoardTracker(
         if (read == null) return null
 
         lastRawRead = read
-        resolvedOrientation = read.resolvedOrientation
         lastConfidence = read.meanConfidence
         lastSquareConfidences = read.squareConfidences
         lastLatencyMs = read.latencyMs
+
+        if (FenifyBoardReader.isUpsideDownBoardPlacement(read.pieceChars)) {
+            return null
+        }
 
         if (!FenValidator.validatePlacement(read.pieceChars).isValid) {
             val currentForInvalid = board
@@ -171,6 +176,9 @@ class NeuralBoardTracker(
                 val clockBlocksFlip = clockTurnHint == ClockTurnState.OPPONENT_CLOCK_ACTIVE &&
                     currentForInvalid.sideToMove != prefColor
                 tryDisambiguateSingleSquareColorByLegalMove(currentForInvalid, read, clockBlocksFlip)?.let {
+                    return it
+                }
+                tryDisambiguateSingleSquareStationaryNoise(currentForInvalid, read, clockBlocksFlip)?.let {
                     return it
                 }
             }
@@ -188,6 +196,7 @@ class NeuralBoardTracker(
                 ClockTurnState.UNKNOWN -> null
             }
             val initBoard = buildInitialBoard(read.pieceChars, initTurn) ?: return null
+            resolvedOrientation = read.resolvedOrientation
             board = initBoard
             calibrated = true
             lastPieceChars = read.pieceChars
@@ -196,13 +205,13 @@ class NeuralBoardTracker(
             pendingJumpCount = 0
             pendingFlippedPlacement = null
             pendingFlippedCount = 0
+            pendingStartPosCount = 0
             turnConfirmedByMove = false
             return lastFen
         }
 
         // Auto-reset cleanly when a fresh game starting position is observed across 2 frames
-        if (currentBoard != null &&
-            placement == ChessBoard.STARTING_BOARD_FEN &&
+        if (placement == ChessBoard.STARTING_BOARD_FEN &&
             currentBoard.boardFen() != ChessBoard.STARTING_BOARD_FEN &&
             read.meanConfidence >= 0.80f
         ) {
@@ -210,6 +219,7 @@ class NeuralBoardTracker(
             if (pendingStartPosCount >= 2) {
                 pendingStartPosCount = 0
                 turnConfirmedByMove = false
+                resolvedOrientation = read.resolvedOrientation
                 return commitBoard(ChessBoard.startingPosition(), read.pieceChars)
             }
             return null
@@ -218,6 +228,7 @@ class NeuralBoardTracker(
 
         // Same placement as tracked board: never flip sideToMove on identical placement
         if (BoardDiffMatcher.placementMatchesBoard(read.pieceChars, currentBoard)) {
+            resolvedOrientation = read.resolvedOrientation
             pendingJumpKey = null
             pendingJumpCount = 0
             pendingFlippedPlacement = null
@@ -229,6 +240,7 @@ class NeuralBoardTracker(
         // 1-ply legal move
         val onePly = BoardDiffMatcher.matchOnePly(currentBoard, placement)
         if (onePly != null) {
+            resolvedOrientation = read.resolvedOrientation
             turnConfirmedByMove = true
             return commitBoard(onePly, read.pieceChars)
         }
@@ -246,6 +258,7 @@ class NeuralBoardTracker(
                 val altNext = BoardDiffMatcher.matchOnePly(flippedTurnBoard, placement)
                 if (altNext != null) {
                     if (!turnConfirmedByMove) {
+                        resolvedOrientation = read.resolvedOrientation
                         turnConfirmedByMove = true
                         return commitBoard(altNext, read.pieceChars)
                     }
@@ -256,6 +269,7 @@ class NeuralBoardTracker(
                         pendingFlippedCount = 1
                     }
                     if (pendingFlippedCount >= 2) {
+                        resolvedOrientation = read.resolvedOrientation
                         turnConfirmedByMove = true
                         return commitBoard(altNext, read.pieceChars)
                     }
@@ -269,12 +283,31 @@ class NeuralBoardTracker(
         // Pruned 2-ply legal move sequence
         val twoPly = BoardDiffMatcher.matchTwoPly(currentBoard, placement)
         if (twoPly != null) {
+            resolvedOrientation = read.resolvedOrientation
             turnConfirmedByMove = true
             return commitBoard(twoPly, read.pieceChars)
         }
 
         // Legal-move-first single-square color disambiguation before falling back to a position jump
         tryDisambiguateSingleSquareColorByLegalMove(currentBoard, read, clockBlocksFlip)?.let {
+            resolvedOrientation = read.resolvedOrientation
+            return it
+        }
+
+        // 1-square stationary flicker guard: after ruling out a color-misread capture above,
+        // no legal chess move alters only 1 square (prevents dropped stationary pieces like f1 Rook from jumping).
+        val diffCount = java.lang.Long.bitCount(BoardDiffMatcher.diffSquareBitboard(currentBoard, read.pieceChars))
+        if (diffCount == 1) {
+            pendingJumpKey = null
+            pendingJumpCount = 0
+            pendingFlippedPlacement = null
+            pendingFlippedCount = 0
+            return lastFen
+        }
+
+        // Single-square stationary vision dropout/misclassification tolerance alongside a unique 1-ply move
+        tryDisambiguateSingleSquareStationaryNoise(currentBoard, read, clockBlocksFlip)?.let {
+            resolvedOrientation = read.resolvedOrientation
             return it
         }
 
@@ -306,6 +339,7 @@ class NeuralBoardTracker(
             turnOverride = jumpTurn,
             fullmoveHint = currentBoard.fullmoveNumber.coerceAtLeast(1),
         ) ?: return null
+        resolvedOrientation = read.resolvedOrientation
         turnConfirmedByMove = false
         return commitBoard(jumpedBoard, read.pieceChars)
     }
@@ -529,6 +563,77 @@ class NeuralBoardTracker(
             if (twoPly != null) {
                 turnConfirmedByMove = true
                 return commitBoard(twoPly, mutated)
+            }
+        }
+
+        return null
+    }
+
+    private fun tryDisambiguateSingleSquareStationaryNoise(
+        currentBoard: ChessBoard,
+        read: NeuralBoardRead,
+        clockBlocksFlip: Boolean,
+    ): String? {
+        val raw = read.pieceChars
+        if (raw.size != 64 || read.meanConfidence < 0.70f) return null
+
+        fun findUniqueOnePlyWithSingleStationaryMismatch(base: ChessBoard): ChessBoard? {
+            val cand = base.copy()
+            val moves = cand.legalMoves()
+            var matchedBoard: ChessBoard? = null
+            var matchCount = 0
+
+            for (mv in moves) {
+                cand.push(mv)
+                var mismatchCount = 0
+                var mismatchSq = -1
+                for (fenIdx in 0 until 64) {
+                    val sq = SquareIndex.fromFenIndex(fenIdx)
+                    val expectedChar = Piece.toChar(cand.pieceAt(sq))
+                    if (expectedChar != raw[fenIdx]) {
+                        mismatchCount++
+                        mismatchSq = sq
+                        if (mismatchCount > 1) break
+                    }
+                }
+                if (mismatchCount == 1 && mismatchSq >= 0) {
+                    val beforePiece = base.pieceAt(mismatchSq)
+                    val afterPiece = cand.pieceAt(mismatchSq)
+                    if (beforePiece != Piece.NONE &&
+                        beforePiece == afterPiece &&
+                        mismatchSq != mv.from &&
+                        mismatchSq != mv.to
+                    ) {
+                        matchCount++
+                        if (matchCount > 1) {
+                            cand.pop()
+                            return null
+                        }
+                        matchedBoard = cand.copy()
+                    }
+                }
+                cand.pop()
+            }
+            return if (matchCount == 1) matchedBoard else null
+        }
+
+        val onePlyMatched = findUniqueOnePlyWithSingleStationaryMismatch(currentBoard)
+        if (onePlyMatched != null) {
+            turnConfirmedByMove = true
+            return commitBoard(onePlyMatched, onePlyMatched.pieceChars())
+        }
+
+        if (!clockBlocksFlip && !turnConfirmedByMove) {
+            val flippedTurnBoard = currentBoard.copy().apply {
+                sideToMove = Piece.oppositeColor(sideToMove)
+                epSquare = SquareIndex.NO_SQUARE
+            }
+            if (FenValidator.validateBoard(flippedTurnBoard).isValid) {
+                val altNext = findUniqueOnePlyWithSingleStationaryMismatch(flippedTurnBoard)
+                if (altNext != null) {
+                    turnConfirmedByMove = true
+                    return commitBoard(altNext, altNext.pieceChars())
+                }
             }
         }
 

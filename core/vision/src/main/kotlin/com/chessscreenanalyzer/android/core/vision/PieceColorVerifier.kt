@@ -303,7 +303,7 @@ object PieceColorVerifier {
                     p65Luma >= whiteCluster - 0.28f * span &&
                     p65Luma >= 182f &&
                     brightFrac >= 0.26f &&
-                    darkFrac < 0.28f
+                    darkFrac < 0.36f
 
                 if (shouldFlipToBlack) {
                     corrected[idx] = ch.lowercaseChar()

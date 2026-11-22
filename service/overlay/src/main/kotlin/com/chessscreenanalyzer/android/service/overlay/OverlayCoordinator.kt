@@ -168,6 +168,8 @@ class OverlayCoordinator(
             message.contains("error", ignoreCase = true) ||
                 message.contains("stopped", ignoreCase = true) ||
                 message.contains("single-app", ignoreCase = true) ||
+                message.contains("blocked", ignoreCase = true) ||
+                message.contains("blank", ignoreCase = true) ||
                 message.contains("lost", ignoreCase = true) ||
                 message.contains("paused", ignoreCase = true) ||
                 message.contains("failed", ignoreCase = true)

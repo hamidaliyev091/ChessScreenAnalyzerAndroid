@@ -381,4 +381,161 @@ class FenifyAndTrackerTest {
         assertEquals('K', read.pieceChars[7 * 8 + 4])
         assertEquals('k', read.pieceChars[0 * 8 + 4])
     }
+
+    @Test
+    fun autoOrientationResolvesWhiteBottomOnRuyLopezPostCastlingEvenWithMissingOrInvalidF1() {
+        val afterD6MissingF1 = "r1bqkb1r/ppp2ppp/2np1n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQ2K1 w kq - 0 5"
+        val invertedBogusFen = "1K2QBNR/PPP1PPPP/2N5/3P4/3p2B1/2n1pn2/ppp2ppp/r1bkqb1r w - - 0 1"
+
+        assertTrue(FenifyBoardReader.isUpsideDownBoardPlacement(FenValidator.parseFenPlacement(invertedBogusFen)!!))
+        assertFalse(FenifyBoardReader.isUpsideDownBoardPlacement(FenValidator.parseFenPlacement(afterD6MissingF1)!!))
+        val blackBottomRawScreen = FenValidator.parseFenPlacement(mirrorPlacementFen(afterD6MissingF1))!!
+        assertTrue(FenifyBoardReader.isUpsideDownBoardPlacement(blackBottomRawScreen))
+        assertEquals(BoardOrientation.BLACK_BOTTOM, FenifyBoardReader.inferOrientationFromPieces(blackBottomRawScreen))
+
+        // (a) Missing f1 Rook with stale BLACK_BOTTOM fallback -> strictly WHITE_BOTTOM in 1 pass
+        val backendMissingF1 = FakeBoardReaderBackend(listOf(afterD6MissingF1, invertedBogusFen))
+        val readA = FenifyBoardReader(backendMissingF1).readBoardFromBgr(
+            bgrBytes = ByteArray(400 * 400 * 3),
+            width = 400,
+            height = 400,
+            orientation = BoardOrientation.AUTO,
+            fallbackOrientation = BoardOrientation.BLACK_BOTTOM,
+        )
+        assertNotNull(readA)
+        assertEquals(BoardOrientation.WHITE_BOTTOM, readA!!.resolvedOrientation)
+        assertEquals(1, backendMissingF1.calls)
+        assertFalse(FenifyBoardReader.isUpsideDownBoardPlacement(readA.pieceChars))
+
+        // (b) Pass 1 misclassifies f1 as invalid rank-1 pawn 'P' (with Rook as 2nd-highest prob)
+        // while Pass 2 would emit the valid-looking 180-inverted FEN -> repairs f1 and stays WHITE_BOTTOM!
+        val afterD6Valid = "r1bqkb1r/ppp2ppp/2np1n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQ1RK1 w kq - 0 5"
+        val invalidF1PawnPieces = FenValidator.parseFenPlacement("r1bqkb1r/ppp2ppp/2np1n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQ1PK1")!!
+        val backendInvalidPass1 = object : BoardReaderBackend {
+            var calls = 0
+            override val providerName: String = "XNNPACK"
+            override fun isReady(): Boolean = true
+            override fun run(inputTensor: FloatBuffer): FloatArray {
+                calls++
+                val pieces = if (calls == 1) invalidF1PawnPieces else FenValidator.parseFenPlacement(invertedBogusFen)!!
+                val out = FloatArray(64 * 13) { 1e-4f }
+                for (r in 0 until 8) {
+                    for (c in 0 until 8) {
+                        val sq = (7 - r) * 8 + c
+                        val clsId = FenifyBoardReader.READER_CLASSES.indexOf(pieces[r * 8 + c])
+                        out[sq * 13 + clsId] = 0.90f
+                        if (calls == 1 && r == 7 && c == 5) {
+                            // Rank 1 f1: 'P'=0.52f, 'R'=0.40f
+                            out[sq * 13 + clsId] = 0.52f
+                            out[sq * 13 + FenifyBoardReader.READER_CLASSES.indexOf('R')] = 0.40f
+                        }
+                    }
+                }
+                return out
+            }
+        }
+        val readB = FenifyBoardReader(backendInvalidPass1).readBoardFromBgr(
+            bgrBytes = ByteArray(400 * 400 * 3),
+            width = 400,
+            height = 400,
+            orientation = BoardOrientation.AUTO,
+            fallbackOrientation = BoardOrientation.BLACK_BOTTOM,
+        )!!
+        assertEquals(BoardOrientation.WHITE_BOTTOM, readB.resolvedOrientation)
+        assertEquals(1, backendInvalidPass1.calls)
+        assertEquals(FenValidator.parseFenPlacement(afterD6Valid), readB.pieceChars)
+    }
+
+    @Test
+    fun castlingFollowedByD6WithDroppedF1RookMatchesCleanlyWithoutDroppingRookOrStalling() {
+        val preCastle = "r1bqkb1r/pppp1ppp/2n2n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4"
+        val postCastle = ChessBoard.fromFen(preCastle).apply { pushUci("e1g1") }.fen()
+        val afterD6Real = ChessBoard.fromFen(postCastle).apply { pushUci("d7d6") }.fen()
+        val stationaryDroppedF1 = "r1bqkb1r/pppp1ppp/2n2n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQ2K1"
+        val afterD6DroppedF1 = "r1bqkb1r/ppp2ppp/2np1n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQ2K1"
+
+        val reader = FenifyBoardReader(
+            FakeBoardReaderBackend(
+                listOf(
+                    stationaryDroppedF1,
+                    stationaryDroppedF1,
+                    stationaryDroppedF1,
+                    afterD6DroppedF1,
+                ),
+            ),
+        )
+        val tracker = NeuralBoardTracker(BoardOrientation.AUTO, "w", reader)
+        assertTrue(tracker.forceSyncFen(postCastle))
+
+        val rgba = ByteBuffer.allocateDirect(400 * 400 * 4)
+        val crop = ScreenRect(0, 0, 400, 400)
+
+        // 3 frames of stationary f1 dropout must keep R on f1 and never adopt a jump dropping f1
+        repeat(3) {
+            val f = tracker.detect(rgba, 400, 400, 1600, 4, crop)
+            assertEquals(postCastle, f)
+        }
+
+        // Next frame plays 4... d6 with f1 still dropped -> matches 1-ply d7d6 and preserves R on f1!
+        val matched = tracker.detect(rgba, 400, 400, 1600, 4, crop)
+        assertNotNull(matched)
+        assertEquals(afterD6Real.substringBefore(' '), matched!!.substringBefore(' '))
+        assertEquals("w", matched.split(' ')[1])
+        assertEquals("5", matched.split(' ')[5])
+        assertEquals(BoardOrientation.WHITE_BOTTOM, tracker.resolvedOrientation)
+    }
+
+    @Test
+    fun pieceColorVerifierRescuesNeoWhiteRookOnDarkGreenF1() {
+        val imgSize = 400
+        val cell = imgSize / 8
+        val realFen = "r1bqkb1r/ppp2ppp/2np1n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQ1RK1 w kq - 0 5"
+        val misreadFen = "r1bqkb1r/ppp2ppp/2np1n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQ1rK1 w kq - 0 5"
+        val pieces = FenValidator.parseFenPlacement(realFen)!!
+        val buf = ByteBuffer.allocateDirect(imgSize * imgSize * 4)
+
+        for (r in 0 until 8) {
+            for (c in 0 until 8) {
+                val idx = r * 8 + c
+                val isLight = (r + c) % 2 == 0
+                val bg = if (isLight) Triple(238, 238, 210) else Triple(118, 150, 86)
+                val ch = pieces[idx]
+                val x0 = c * cell
+                val y0 = r * cell
+                for (py in y0 until y0 + cell) {
+                    val v = (py - y0).toFloat() / cell.toFloat()
+                    for (px in x0 until x0 + cell) {
+                        val u = (px - x0).toFloat() / cell.toFloat()
+                        // ~24% thin dark border outline + bright white interior fill on White Rook at f1
+                        val inOuterStroke = ch != null && u in 0.22f..0.78f && v in 0.22f..0.78f &&
+                            (u !in 0.26f..0.74f || v !in 0.26f..0.74f)
+                        val inInnerFill = ch != null && u in 0.26f..0.74f && v in 0.26f..0.74f
+                        val rgb = when {
+                            inInnerFill && ch!!.isUpperCase() -> Triple(246, 245, 240)
+                            inOuterStroke && ch!!.isUpperCase() -> Triple(42, 40, 38)
+                            (inInnerFill || inOuterStroke) && ch!!.isLowerCase() -> Triple(68, 66, 64)
+                            else -> bg
+                        }
+                        val off = (py * imgSize + px) * 4
+                        buf.put(off, rgb.first.toByte())
+                        buf.put(off + 1, rgb.second.toByte())
+                        buf.put(off + 2, rgb.third.toByte())
+                        buf.put(off + 3, 255.toByte())
+                    }
+                }
+            }
+        }
+        buf.rewind()
+
+        val read = FenifyBoardReader(FakeBoardReaderBackend(listOf(misreadFen))).readBoard(
+            rgba = buf,
+            imgWidth = imgSize,
+            imgHeight = imgSize,
+            rowStride = imgSize * 4,
+            pixelStride = 4,
+            cropRect = ScreenRect(0, 0, imgSize, imgSize),
+            orientation = BoardOrientation.WHITE_BOTTOM,
+        )!!
+        assertEquals('R', read.pieceChars[7 * 8 + 5])
+    }
 }

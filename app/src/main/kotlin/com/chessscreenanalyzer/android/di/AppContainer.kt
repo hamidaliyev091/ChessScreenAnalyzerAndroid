@@ -332,12 +332,18 @@ class AppContainer(context: Context) {
         // Give Activity swatch a brief frame to settle before sampling ImageReader
         delay(150L)
 
-        val mode = overlayCoordinator.runFlagSecureProbe(activitySwatchRect = activitySwatchBounds) { cx, cy ->
-            val frame = capturePipeline.acquireNextNonNullFrame(800L)
-                ?: capturePipeline.acquireLatestFrame()
-            frame?.use { f ->
-                sampleRgbPixel(f, cx, cy)
+        val mode = try {
+            overlayCoordinator.runFlagSecureProbe(activitySwatchRect = activitySwatchBounds) { cx, cy ->
+                val frame = capturePipeline.acquireNextNonNullFrame(800L)
+                    ?: capturePipeline.acquireLatestFrame()
+                frame?.use { f ->
+                    sampleRgbPixel(f, cx, cy)
+                }
             }
+        } finally {
+            // ColorOS OplusScreenSecurityMask may black out the probe frame; purge it so LTPO VRR never serves a stale black frame.
+            delay(60L)
+            capturePipeline.invalidateCachedFrame()
         }
         stateMachine.recordDiagnostic("INFO", "FLAG_SECURE probe finished: mode=$mode")
     }

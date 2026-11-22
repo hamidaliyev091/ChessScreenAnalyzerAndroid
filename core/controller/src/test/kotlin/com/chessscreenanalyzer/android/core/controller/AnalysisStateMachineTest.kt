@@ -66,9 +66,15 @@ class AnalysisStateMachineTest {
         override val singleAppDetected = MutableStateFlow(false)
         override val captureActive = MutableStateFlow(true)
         var acquireNextCalls = 0
+        var invalidateCalls = 0
 
         fun pushFrame(frame: CapturedFrame?) {
             frames.addLast(frame)
+        }
+
+        override fun invalidateCachedFrame() {
+            invalidateCalls++
+            frames.clear()
         }
 
         override suspend fun acquireLatestFrame(): CapturedFrame? =
@@ -2392,5 +2398,200 @@ class AnalysisStateMachineTest {
             }
             return out
         }
+    }
+
+    @Test
+    fun `castling verification followed by immediate d6 with dropped f1 transitions cleanly without stall`() = runTest {
+        val preCastle = "r1bqkb1r/pppp1ppp/2n2n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4"
+        val postCastle = ChessBoard.fromFen(preCastle).apply { pushUci("e1g1") }.fen()
+        val afterD6Real = ChessBoard.fromFen(postCastle).apply { pushUci("d7d6") }.fen()
+        val afterD6DroppedF1 = "r1bqkb1r/ppp2ppp/2np1n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQ2K1 w kq - 0 5"
+
+        val reader = FenifyBoardReader(
+            FakeBoardReaderBackend(
+                listOf(
+                    preCastle,
+                    preCastle,
+                    postCastle,
+                    afterD6DroppedF1,
+                    afterD6DroppedF1,
+                ),
+            ),
+        )
+        val tracker = NeuralBoardTracker(BoardOrientation.AUTO, "w", reader)
+        val dispatcher = FakeMoveDispatcher(initialArmed = true)
+        val engine = FakeEnginePort(bestMove = "e1g1")
+        val preFrame = squarePatchFrame(TEST_REGION, BoardOrientation.WHITE_BOTTOM, setOf("e1", "h1"))
+        val postCastleFrame = squarePatchFrame(TEST_REGION, BoardOrientation.WHITE_BOTTOM, setOf("g1", "f1", "d7"))
+        val afterD6Frame = squarePatchFrame(TEST_REGION, BoardOrientation.WHITE_BOTTOM, setOf("g1", "f1", "d6"))
+
+        val frameSrc = FakeFrameSource(persistentFallback = afterD6Frame).apply {
+            pushFrame(preFrame) // CALIBRATE
+            pushFrame(preFrame) // boardMatchesBase in ANALYZING
+            pushFrame(postCastleFrame) // VERIFYING e1g1
+            pushFrame(afterD6Frame) // IDLE immediate 4... d6 reply
+        }
+
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            moveDispatcher = dispatcher,
+            enginePort = engine,
+            boardReader = reader,
+            tracker = tracker,
+            initialConfig = ChessConfig(
+                mode = AppMode.AUTOCLICK,
+                orientation = BoardOrientation.AUTO,
+                stabilityFrames = 1,
+                delaySeconds = 0f,
+                requireArm = false,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = true,
+            verifyTimeoutMs = 100L,
+            verifyPollIntervalMs = 10L,
+            verifyInitialSettleMs = 0L,
+            monotonicNowMs = { testScheduler.currentTime },
+            ioDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        sm.stepOnce() // ANALYZING -> CLICKING
+        sm.stepOnce() // CLICKING (e1g1) -> VERIFYING
+        assertEquals(MachineState.VERIFYING, sm.state.value)
+
+        sm.stepOnce() // VERIFYING sees postCastle -> IDLE
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertEquals(postCastle.split(' ').take(4), sm.telemetry.value.currentFen!!.split(' ').take(4))
+
+        // Next IDLE poll sees 4... d6 (with f1 dropped in raw read) -> immediately matches & queues move 5!
+        engine.bestMove = "c2c3"
+        sm.stepOnce() // IDLE -> WAITING_OPPONENT
+        assertEquals(MachineState.WAITING_OPPONENT, sm.state.value)
+        sm.stepOnce() // WAITING_OPPONENT -> DETECTED_MOVE
+        assertEquals(MachineState.DETECTED_MOVE, sm.state.value)
+        assertEquals(BoardOrientation.WHITE_BOTTOM, sm.telemetry.value.resolvedOrientation)
+        assertEquals(afterD6Real.split(' ').take(4), sm.telemetry.value.currentFen!!.split(' ').take(4))
+
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        sm.stepOnce() // ANALYZING -> CLICKING (no stall!)
+        assertEquals(MachineState.CLICKING, sm.state.value)
+        sm.stepOnce() // CLICKING (c2c3) -> VERIFYING
+        assertEquals(MachineState.VERIFYING, sm.state.value)
+        assertEquals(listOf("e1g1", "c2c3"), dispatcher.executedMoves.map { it.first })
+    }
+
+    @Test
+    fun `autoDetectBoard does not apply stale BLACK_BOTTOM orientation on WHITE_BOTTOM Ruy Lopez`() = runTest {
+        val width = 640
+        val height = 640
+        val cols = 6
+        val yoloData = FloatArray(5 * cols).apply {
+            this[0 * cols + 0] = 320f
+            this[1 * cols + 0] = 320f
+            this[2 * cols + 0] = 400f
+            this[3 * cols + 0] = 400f
+            this[4 * cols + 0] = 0.96f
+        }
+        val locator = YoloBoardLocator(
+            backend = object : YoloLocatorBackend {
+                override val providerName: String = "CPU"
+                override fun isAvailable(): Boolean = true
+                override fun run(inputTensor: FloatBuffer): YoloRawOutput = YoloRawOutput(yoloData, 5, cols)
+                override fun close() = Unit
+            },
+        )
+        val afterD6MissingF1 = "r1bqkb1r/ppp2ppp/2np1n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQ2K1 w kq - 0 5"
+        val invertedBogusFen = "1K2QBNR/PPP1PPPP/2N5/3P4/3p2B1/2n1pn2/ppp2ppp/r1bkqb1r w - - 0 1"
+        val boardReader = FenifyBoardReader(FakeBoardReaderBackend(listOf(afterD6MissingF1, invertedBogusFen)))
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame(width, height, fillByte = 120.toByte()))
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            boardReader = boardReader,
+            yoloLocator = locator,
+            initialConfig = ChessConfig(mode = AppMode.OVERLAY, orientation = BoardOrientation.BLACK_BOTTOM),
+        )
+
+        // Simulate user having stale BLACK_BOTTOM before switching to AUTO and tapping Detect
+        assertEquals(BoardOrientation.BLACK_BOTTOM, sm.telemetry.value.resolvedOrientation)
+        sm.setOrientation(BoardOrientation.AUTO)
+        sm.processPendingCommands()
+
+        sm.autoDetectBoard()
+        sm.processPendingCommands()
+
+        assertEquals(BoardOrientation.WHITE_BOTTOM, sm.telemetry.value.resolvedOrientation)
+        assertEquals(MachineState.DETECTED_MOVE, sm.state.value)
+        assertEquals("w", sm.telemetry.value.currentFen?.split(' ')?.get(1))
+        assertFalse(sm.telemetry.value.currentFen.orEmpty().startsWith("1K2QBNR"))
+    }
+
+    @Test
+    fun `switching from FLAG_SECURE black frame to lit Chrome frame clears capture-blocked warning and detects board`() = runTest {
+        val width = 640
+        val height = 640
+        val cols = 6
+        val yoloData = FloatArray(5 * cols).apply {
+            this[0 * cols + 0] = 320f
+            this[1 * cols + 0] = 320f
+            this[2 * cols + 0] = 400f
+            this[3 * cols + 0] = 400f
+            this[4 * cols + 0] = 0.96f
+        }
+        var emitValidBox = false
+        val locator = YoloBoardLocator(
+            backend = object : YoloLocatorBackend {
+                override val providerName: String = "CPU"
+                override fun isAvailable(): Boolean = true
+                override fun run(inputTensor: FloatBuffer): YoloRawOutput =
+                    if (emitValidBox) YoloRawOutput(yoloData, 5, cols) else YoloRawOutput(FloatArray(5), 1, 5)
+                override fun close() = Unit
+            },
+        )
+        val overlay = FakeOverlayController()
+        val boardReader = FenifyBoardReader(FakeBoardReaderBackend(listOf(START_FEN)))
+        val frameSrc = FakeFrameSource(persistentFallback = null)
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            overlayController = overlay,
+            boardReader = boardReader,
+            yoloLocator = locator,
+            initialConfig = ChessConfig(mode = AppMode.OVERLAY, orientation = BoardOrientation.AUTO),
+        )
+
+        // 1. Native Chess.com returns black FLAG_SECURE frame -> CAPTURE_BLOCKED_STATUS warning
+        sm.onForegroundPackageChanged("com.chess")
+        sm.processPendingCommands()
+        frameSrc.pushFrame(solidRgbaFrame(width, height, fillByte = 0))
+        sm.autoDetectBoard()
+        sm.processPendingCommands()
+        assertEquals(AnalysisStateMachine.CAPTURE_BLOCKED_STATUS, sm.telemetry.value.statusMessage)
+        assertEquals(AnalysisStateMachine.CAPTURE_BLOCKED_STATUS, overlay.warnings.lastOrNull())
+
+        // 2. Switching to Chrome immediately invalidates cached frame and clears stale warning
+        val invBeforeSwitch = frameSrc.invalidateCalls
+        sm.onForegroundPackageChanged("com.android.chrome")
+        sm.processPendingCommands()
+        assertTrue(frameSrc.invalidateCalls > invBeforeSwitch)
+        assertNull(overlay.warnings.lastOrNull())
+        assertFalse(sm.telemetry.value.statusMessage == AnalysisStateMachine.CAPTURE_BLOCKED_STATUS)
+
+        // 3. If Chrome itself returns a blank frame, it never tells a Chrome user "open Chess.com in Chrome"
+        frameSrc.pushFrame(solidRgbaFrame(width, height, fillByte = 0))
+        sm.autoDetectBoard()
+        sm.processPendingCommands()
+        assertEquals(AnalysisStateMachine.CAPTURE_BLOCKED_BROWSER_STATUS, sm.telemetry.value.statusMessage)
+        assertEquals(AnalysisStateMachine.CAPTURE_BLOCKED_BROWSER_STATUS, overlay.warnings.lastOrNull())
+
+        // 4. Fresh lit Chrome frame detects board cleanly and clears warning
+        emitValidBox = true
+        frameSrc.pushFrame(solidRgbaFrame(width, height, fillByte = 120.toByte()))
+        sm.autoDetectBoard()
+        sm.processPendingCommands()
+        assertNull(overlay.warnings.lastOrNull())
+        assertEquals(ScreenRect(120, 120, 400, 400), sm.boardRegion.value)
+        assertEquals(MachineState.DETECTED_MOVE, sm.state.value)
+        assertEquals(START_FEN, sm.telemetry.value.currentFen)
     }
 }

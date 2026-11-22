@@ -35,6 +35,7 @@ data class CapturedFrame(
 interface ScreenFrameSource {
     suspend fun acquireLatestFrame(): CapturedFrame?
     suspend fun acquireNextNonNullFrame(timeoutMs: Long = 1000L): CapturedFrame?
+    fun invalidateCachedFrame() {}
     val captureBounds: StateFlow<ScreenRect?>
     val singleAppDetected: StateFlow<Boolean>
     val captureActive: StateFlow<Boolean>

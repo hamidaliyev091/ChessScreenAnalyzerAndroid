@@ -209,6 +209,7 @@ class AnalysisStateMachine(
     private var armedTargetPackage: String? = null
     private var latestForegroundPackage: String? = null
     private var lastDisplayBounds: ScreenRect? = null
+    private var lastProcessedForegroundPackage: String? = null
     private val emergencyAbortFlag = AtomicBoolean(false)
     private val clockDetector = ClockDetector()
     private var latestClockSnapshot: ClockSnapshot = ClockSnapshot()
@@ -226,6 +227,8 @@ class AnalysisStateMachine(
         if (inForeground && !prev) {
             pendingFen = null
             pendingCount = 0
+        } else if (!inForeground && prev) {
+            frameSource?.invalidateCachedFrame()
         }
         wake()
     }
@@ -275,6 +278,7 @@ class AnalysisStateMachine(
 
     private var detectionFailures: Int = 0
     private var lowConfWarningActive: Boolean = false
+    private var captureBlockedWarningActive: Boolean = false
     private var gameOverReason: GameOverReason = GameOverReason.NONE
     private var newGameResetFrames: Int = 0
     private var forcedClockSelfZeroFrames: Int = 0
@@ -320,6 +324,7 @@ class AnalysisStateMachine(
         executeOnAnalysisReady = false
         verifyRetries = 0
         detectionFailures = 0
+        captureBlockedWarningActive = false
         pendingFen = null
         pendingCount = 0
         expectedFen = null
@@ -440,8 +445,10 @@ class AnalysisStateMachine(
             return
         }
         var triggerImmediateAbort = false
+        var pkgChanged = false
         synchronized(safetyLock) {
             if (pkg != null) {
+                pkgChanged = latestForegroundPackage != pkg
                 latestForegroundPackage = pkg
                 if (autoclickArmed) {
                     val target = armedTargetPackage
@@ -455,6 +462,9 @@ class AnalysisStateMachine(
                     }
                 }
             }
+        }
+        if (pkgChanged) {
+            frameSource?.invalidateCachedFrame()
         }
         if (triggerImmediateAbort && pkg != null) {
             autoclickArmed = false
@@ -878,6 +888,7 @@ class AnalysisStateMachine(
         autoplayLocked = false
         verifyRetries = 0
         detectionFailures = 0
+        captureBlockedWarningActive = false
         lastAutoclickedFen = null
         pendingFen = null
         pendingCount = 0
@@ -903,6 +914,7 @@ class AnalysisStateMachine(
         autoplayLocked = false
         detectionFailures = 0
         lowConfWarningActive = false
+        captureBlockedWarningActive = false
         clearGameOverState(resetClock = true)
         frameChangeDetector.reset()
         val region = _boardRegion.value
@@ -941,10 +953,15 @@ class AnalysisStateMachine(
         if (isTransientForegroundPackage(pkg)) {
             return
         }
-        if (latestForegroundPackage != pkg) {
+        val pkgChanged = lastProcessedForegroundPackage != pkg
+        var clearedBlocked = false
+        if (pkgChanged) {
+            lastProcessedForegroundPackage = pkg
             transientIgnoreUntilMs = monotonicNowMs() + transientCooldownMs
             pendingFen = null
             pendingCount = 0
+            frameSource?.invalidateCachedFrame()
+            clearedBlocked = clearCaptureBlockedWarning(_boardRegion.value, clearStatusTo = "App switched — ready")
         }
         val shouldDisarm: Boolean
         synchronized(safetyLock) {
@@ -968,10 +985,17 @@ class AnalysisStateMachine(
         }
         if (shouldDisarm) {
             handleForceAppSwitchDisarm(pkg)
+        } else if (clearedBlocked) {
+            emitTelemetry(force = true)
         }
     }
 
     private fun handleForceAppSwitchDisarm(pkg: String) {
+        if (lastProcessedForegroundPackage != pkg) {
+            lastProcessedForegroundPackage = pkg
+            frameSource?.invalidateCachedFrame()
+        }
+        clearCaptureBlockedWarning(_boardRegion.value)
         autoclickArmed = false
         executeOnAnalysisReady = false
         synchronized(safetyLock) { armedTargetPackage = null }
@@ -1150,6 +1174,7 @@ class AnalysisStateMachine(
         paused = false
         autoplayLocked = false
         lowConfWarningActive = false
+        captureBlockedWarningActive = false
         verifyRetries = 0
         promoSlotRetries = 0
         retryPromoSlotOnly = false
@@ -1192,7 +1217,7 @@ class AnalysisStateMachine(
             return
         }
 
-        val (detected, frameStats) = frame.use { f ->
+        var (detected, frameStats) = frame.use { f ->
             val res = runCatching {
                 locator.locateBoard(
                     rgba = f.buffer,
@@ -1235,28 +1260,84 @@ class AnalysisStateMachine(
             res to stats
         }
 
+        if ((detected == null || !detected.rect.isValid) && frameStats?.isBlankOrSecureBlocked == true) {
+            frameSource?.invalidateCachedFrame()
+            val retryFrame = frameSource?.acquireNextNonNullFrame(350L)
+            if (retryFrame != null) {
+                val (retryRes, retryStats) = retryFrame.use { rf ->
+                    val res = runCatching {
+                        locator.locateBoard(
+                            rgba = rf.buffer,
+                            imgWidth = rf.width,
+                            imgHeight = rf.height,
+                            rowStride = rf.rowStride,
+                            pixelStride = rf.pixelStride,
+                            excludeRects = excludeRects,
+                            reader = boardReader,
+                            sourceIsBgr = rf.isBgr,
+                            passiveMode = passive,
+                        )
+                    }.onFailure { exc ->
+                        appendLog("ERROR", "Auto-detect retry locateBoard error: ${exc.message}")
+                    }.getOrNull()
+                    val stats = if (res == null || !res.rect.isValid) {
+                        locator.lastFrameStats ?: VisionPreprocessor.sampleFrameLuminanceStats(
+                            rgba = rf.buffer,
+                            imgWidth = rf.width,
+                            imgHeight = rf.height,
+                            rowStride = rf.rowStride,
+                            pixelStride = rf.pixelStride,
+                            sourceIsBgr = rf.isBgr,
+                        )
+                    } else {
+                        if (res.initialRead != null && !res.lowPieceConfidenceHint) {
+                            updateClockFromFrame(rf, res.rect)
+                            frameChangeDetector.evaluate(
+                                rgba = rf.buffer,
+                                imgWidth = rf.width,
+                                imgHeight = rf.height,
+                                rowStride = rf.rowStride,
+                                pixelStride = rf.pixelStride,
+                                boardRect = res.rect,
+                                sourceIsBgr = rf.isBgr,
+                            )
+                        }
+                        null
+                    }
+                    res to stats
+                }
+                detected = retryRes
+                if (retryStats != null) {
+                    frameStats = retryStats
+                }
+            }
+        }
+
         if (locator.lastDiagnosticMessage.isNotBlank()) {
             appendLog("INFO", locator.lastDiagnosticMessage)
         }
 
         if (detected == null || !detected.rect.isValid) {
             if (frameStats?.isBlankOrSecureBlocked == true) {
+                val blockedMsg = resolveCaptureBlockedMessage()
+                val fgPkg = synchronized(safetyLock) { latestForegroundPackage }
+                val singleApp = frameSource?.singleAppDetected?.value == true
+                captureBlockedWarningActive = true
                 appendLog(
                     "WARN",
-                    "Captured frame is blank/black (meanLuma=${"%.1f".format(java.util.Locale.US, frameStats.meanLuma)}, p95Luma=${frameStats.p95Luma}, maxLuma=${frameStats.maxLuma}) — $CAPTURE_BLOCKED_STATUS",
+                    "Captured frame is blank/black (fgPkg=${fgPkg ?: "unknown"}, singleApp=$singleApp, meanLuma=${"%.1f".format(java.util.Locale.US, frameStats.meanLuma)}, p95Luma=${frameStats.p95Luma}, maxLuma=${frameStats.maxLuma}) — $blockedMsg",
                 )
-                reportStatus(CAPTURE_BLOCKED_STATUS)
-                overlayController?.setWarning(CAPTURE_BLOCKED_STATUS, _boardRegion.value)
+                reportStatus(blockedMsg)
+                overlayController?.setWarning(blockedMsg, _boardRegion.value)
             } else {
+                clearCaptureBlockedWarning(_boardRegion.value)
                 appendLog("WARN", "Auto-detect could not locate a chessboard on screen")
                 reportStatus("No chessboard detected — try Select Region")
             }
             emitTelemetry(force = true)
             return
         }
-        if (statusMessage == CAPTURE_BLOCKED_STATUS) {
-            overlayController?.setWarning(null, detected.rect)
-        }
+        clearCaptureBlockedWarning(detected.rect)
 
         val physRect = detected.rect
         saveRegionInternal(physRect)
@@ -1271,6 +1352,12 @@ class AnalysisStateMachine(
             val orientCompatible = initRead != null &&
                 (config.orientation == BoardOrientation.AUTO || initRead.resolvedOrientation == config.orientation)
             if (initRead != null && orientCompatible) {
+                if (config.orientation == BoardOrientation.AUTO &&
+                    (initRead.resolvedOrientation == BoardOrientation.WHITE_BOTTOM ||
+                        initRead.resolvedOrientation == BoardOrientation.BLACK_BOTTOM)
+                ) {
+                    updateResolvedOrientation(initRead.resolvedOrientation)
+                }
                 val tracker = effectiveTracker
                 val directFen = tracker?.detectFromRead(initRead)
                 if (directFen != null && isPlausibleInitialCalibrationFen(directFen)) {
@@ -1312,6 +1399,7 @@ class AnalysisStateMachine(
         autoplayLocked = false
         verifyRetries = 0
         lowConfWarningActive = false
+        captureBlockedWarningActive = false
         lastAutoclickedFen = null
         executeOnAnalysisReady = false
         pendingPromotionMove = null
@@ -1465,12 +1553,18 @@ class AnalysisStateMachine(
         }
         if (fen == null) {
             if (cropStats?.isBlankOrSecureBlocked == true) {
+                val blockedMsg = resolveCaptureBlockedMessage()
+                val fgPkg = synchronized(safetyLock) { latestForegroundPackage }
+                val singleApp = frameSource?.singleAppDetected?.value == true
+                captureBlockedWarningActive = true
                 appendLog(
                     "WARN",
-                    "Immediate calibration frame is blank/black (meanLuma=${"%.1f".format(java.util.Locale.US, cropStats.meanLuma)}, maxLuma=${cropStats.maxLuma}) — $CAPTURE_BLOCKED_STATUS",
+                    "Immediate calibration frame is blank/black (fgPkg=${fgPkg ?: "unknown"}, singleApp=$singleApp, meanLuma=${"%.1f".format(java.util.Locale.US, cropStats.meanLuma)}, maxLuma=${cropStats.maxLuma}) — $blockedMsg",
                 )
-                reportStatus(CAPTURE_BLOCKED_STATUS)
-                overlayController?.setWarning(CAPTURE_BLOCKED_STATUS, region)
+                reportStatus(blockedMsg)
+                overlayController?.setWarning(blockedMsg, region)
+            } else {
+                clearCaptureBlockedWarning(region, clearStatusTo = "Searching for chessboard in selected region...")
             }
             if (currentClockFlagReason() != GameOverReason.NONE) {
                 enterGameOver(currentClockFlagReason(), lastStableFen)
@@ -1478,9 +1572,7 @@ class AnalysisStateMachine(
             }
             return false
         }
-        if (statusMessage == CAPTURE_BLOCKED_STATUS) {
-            overlayController?.setWarning(null, region)
-        }
+        clearCaptureBlockedWarning(region)
 
         appendLog("INFO", "Immediate calibration detected: $fen")
         lastStableFen = fen
@@ -1568,9 +1660,7 @@ class AnalysisStateMachine(
         }
 
         if (fen != null) {
-            if (statusMessage == CAPTURE_BLOCKED_STATUS) {
-                overlayController?.setWarning(null, region)
-            }
+            clearCaptureBlockedWarning(region)
             appendLog("INFO", "Calibration detected: $fen")
             lastStableFen = fen
             lastBaseFen = fen
@@ -1596,19 +1686,20 @@ class AnalysisStateMachine(
         } else if (currentClockFlagReason() != GameOverReason.NONE) {
             enterGameOver(currentClockFlagReason(), lastStableFen)
         } else if (cropStats?.isBlankOrSecureBlocked == true) {
+            val blockedMsg = resolveCaptureBlockedMessage()
+            val fgPkg = synchronized(safetyLock) { latestForegroundPackage }
+            val singleApp = frameSource?.singleAppDetected?.value == true
+            captureBlockedWarningActive = true
             appendLog(
                 "WARN",
-                "Calibration frame is blank/black (meanLuma=${"%.1f".format(java.util.Locale.US, cropStats.meanLuma)}, maxLuma=${cropStats.maxLuma}) — $CAPTURE_BLOCKED_STATUS",
+                "Calibration frame is blank/black (fgPkg=${fgPkg ?: "unknown"}, singleApp=$singleApp, meanLuma=${"%.1f".format(java.util.Locale.US, cropStats.meanLuma)}, maxLuma=${cropStats.maxLuma}) — $blockedMsg",
             )
-            overlayController?.setWarning(CAPTURE_BLOCKED_STATUS, region)
-            reportStatus(CAPTURE_BLOCKED_STATUS)
+            overlayController?.setWarning(blockedMsg, region)
+            reportStatus(blockedMsg)
             detectionFailures++
             sleepInterruptible(1000L)
         } else {
-            if (statusMessage == CAPTURE_BLOCKED_STATUS) {
-                overlayController?.setWarning(null, region)
-                reportStatus("Searching for chessboard in selected region...")
-            }
+            clearCaptureBlockedWarning(region, clearStatusTo = "Searching for chessboard in selected region...")
             handleCalibrateFailure()
         }
     }
@@ -1640,6 +1731,22 @@ class AnalysisStateMachine(
         val region = _boardRegion.value
         val pollMs = computePollIntervalMs()
         if (!isCaptureActive() || ownAppInForeground || tracker == null || region == null || !region.isValid) {
+            if (captureBlockedWarningActive && isCaptureActive() && !ownAppInForeground) {
+                val peek = frameSource?.acquireLatestFrame()
+                val isLit = peek?.use { pf ->
+                    !VisionPreprocessor.sampleFrameLuminanceStats(
+                        rgba = pf.buffer,
+                        imgWidth = pf.width,
+                        imgHeight = pf.height,
+                        rowStride = pf.rowStride,
+                        pixelStride = pf.pixelStride,
+                        sourceIsBgr = pf.isBgr,
+                    ).isBlankOrSecureBlocked
+                } == true
+                if (isLit) {
+                    clearCaptureBlockedWarning(region, clearStatusTo = "Capture active — tap Auto-Detect or Select Region")
+                }
+            }
             emitTelemetry()
             sleepInterruptible(pollMs)
             return
@@ -1661,6 +1768,7 @@ class AnalysisStateMachine(
             overlay != null &&
             overlay.flagSecureMode.value != FlagSecureMode.PASS_THROUGH
 
+        var sawLitFrameInIdle = false
         val fen: String? = if (maskCheckRequired) {
             val rawFrame = frameSource?.acquireLatestFrame()
             if (rawFrame == null) {
@@ -1673,6 +1781,17 @@ class AnalysisStateMachine(
             var checkedClockOnRaw = false
             val needDetect = rawFrame.use { f ->
                 recordFpsTick()
+                if (captureBlockedWarningActive) {
+                    sawLitFrameInIdle = !VisionPreprocessor.sampleFrameLuminanceStats(
+                        rgba = f.buffer,
+                        imgWidth = f.width,
+                        imgHeight = f.height,
+                        rowStride = f.rowStride,
+                        pixelStride = f.pixelStride,
+                        cropRect = region,
+                        sourceIsBgr = f.isBgr,
+                    ).isBlankOrSecureBlocked
+                }
                 val mask = frameChangeDetector.buildSampleMask(
                     imgWidth = f.width,
                     imgHeight = f.height,
@@ -1703,6 +1822,9 @@ class AnalysisStateMachine(
                 need
             }
             if (!needDetect) {
+                if (sawLitFrameInIdle && clearCaptureBlockedWarning(region, clearStatusTo = "Tracking resumed")) {
+                    emitTelemetry(force = true)
+                }
                 if (checkedClockOnRaw &&
                     gameOverReason == GameOverReason.NONE &&
                     currentClockFlagReason() != GameOverReason.NONE
@@ -1722,6 +1844,17 @@ class AnalysisStateMachine(
                 return
             }
             cleanFrame.use { cf ->
+                if (captureBlockedWarningActive && !sawLitFrameInIdle) {
+                    sawLitFrameInIdle = !VisionPreprocessor.sampleFrameLuminanceStats(
+                        rgba = cf.buffer,
+                        imgWidth = cf.width,
+                        imgHeight = cf.height,
+                        rowStride = cf.rowStride,
+                        pixelStride = cf.pixelStride,
+                        cropRect = region,
+                        sourceIsBgr = cf.isBgr,
+                    ).isBlankOrSecureBlocked
+                }
                 updateClockFromFrame(cf, region)
                 if (gameOverReason == GameOverReason.NONE && currentClockFlagReason() != GameOverReason.NONE) {
                     null
@@ -1739,6 +1872,17 @@ class AnalysisStateMachine(
             var gatedReturn = false
             val det = frame.use { f ->
                 recordFpsTick()
+                if (captureBlockedWarningActive) {
+                    sawLitFrameInIdle = !VisionPreprocessor.sampleFrameLuminanceStats(
+                        rgba = f.buffer,
+                        imgWidth = f.width,
+                        imgHeight = f.height,
+                        rowStride = f.rowStride,
+                        pixelStride = f.pixelStride,
+                        cropRect = region,
+                        sourceIsBgr = f.isBgr,
+                    ).isBlankOrSecureBlocked
+                }
                 updateClockFromFrame(f, region)
                 if (gameOverReason == GameOverReason.NONE && currentClockFlagReason() != GameOverReason.NONE) {
                     return@use null
@@ -1770,11 +1914,20 @@ class AnalysisStateMachine(
                 return
             }
             if (gatedReturn) {
+                if (sawLitFrameInIdle && clearCaptureBlockedWarning(region, clearStatusTo = "Tracking resumed")) {
+                    emitTelemetry(force = true)
+                }
                 emitTelemetry()
                 sleepInterruptible(pollMs)
                 return
             }
             det
+        }
+
+        if ((sawLitFrameInIdle || fen != null) && captureBlockedWarningActive) {
+            if (clearCaptureBlockedWarning(region, clearStatusTo = "Tracking resumed")) {
+                emitTelemetry(force = true)
+            }
         }
 
         if (gameOverReason == GameOverReason.NONE && currentClockFlagReason() != GameOverReason.NONE) {
@@ -2602,6 +2755,7 @@ class AnalysisStateMachine(
             lastStableFen = targetFen
             lastBaseFen = targetFen
         }
+        frameChangeDetector.reset()
         verifyRetries = 0
         pendingPromotionMove = null
         promoSlotRetries = 0
@@ -3039,6 +3193,7 @@ class AnalysisStateMachine(
         effectiveTracker?.setExpectedPromotion(null)
         cancelAnalysis(updateStatus = false)
         clearOverlay()
+        captureBlockedWarningActive = false
         overlayController?.setWarning(null, _boardRegion.value)
 
         if (fen != null) {
@@ -3198,6 +3353,55 @@ class AnalysisStateMachine(
         }
     }
 
+    private fun isBrowserPackage(pkg: String?): Boolean {
+        val lower = pkg?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return false
+        return lower == "com.android.chrome" ||
+            lower.startsWith("com.chrome.") ||
+            lower.startsWith("com.brave.browser") ||
+            lower.startsWith("org.mozilla.") ||
+            lower.startsWith("com.sec.android.app.sbrowser") ||
+            lower.startsWith("com.opera.") ||
+            lower.startsWith("com.microsoft.emmx") ||
+            lower.startsWith("com.vivaldi.browser") ||
+            lower.startsWith("com.duckduckgo.mobile.android") ||
+            lower.startsWith("com.kiwibrowser.browser") ||
+            lower.startsWith("com.heytap.browser") ||
+            lower.startsWith("com.coloros.browser") ||
+            lower.startsWith("com.oplus.browser")
+    }
+
+    private fun resolveCaptureBlockedMessage(): String {
+        if (frameSource?.singleAppDetected?.value == true) {
+            return CAPTURE_BLOCKED_SINGLE_APP_STATUS
+        }
+        val fgPkg = synchronized(safetyLock) { latestForegroundPackage }
+        return if (isBrowserPackage(fgPkg)) {
+            CAPTURE_BLOCKED_BROWSER_STATUS
+        } else {
+            CAPTURE_BLOCKED_STATUS
+        }
+    }
+
+    private fun isAnyCaptureBlockedStatus(msg: String?): Boolean =
+        msg == CAPTURE_BLOCKED_STATUS ||
+            msg == CAPTURE_BLOCKED_BROWSER_STATUS ||
+            msg == CAPTURE_BLOCKED_SINGLE_APP_STATUS
+
+    private fun clearCaptureBlockedWarning(
+        region: ScreenRect? = _boardRegion.value,
+        clearStatusTo: String? = null,
+    ): Boolean {
+        val wasActive = captureBlockedWarningActive || isAnyCaptureBlockedStatus(statusMessage)
+        if (!wasActive) return false
+        captureBlockedWarningActive = false
+        overlayController?.setWarning(null, region)
+        if (clearStatusTo != null && isAnyCaptureBlockedStatus(statusMessage)) {
+            statusMessage = clearStatusTo
+            emitTelemetry(force = true)
+        }
+        return true
+    }
+
     private fun computeFps(): Float {
         if (fpsTimestamps.size < 2) return 0f
         val spanMs = fpsTimestamps.last() - fpsTimestamps.first()
@@ -3293,6 +3497,10 @@ class AnalysisStateMachine(
         const val DEFAULT_OWN_PACKAGE = "com.chessscreenanalyzer.android"
         const val CAPTURE_BLOCKED_STATUS =
             "Capture blocked by app (FLAG_SECURE) — open Chess.com in Chrome"
+        const val CAPTURE_BLOCKED_BROWSER_STATUS =
+            "Blank frame captured in browser — grant 'Entire screen' capture, close Incognito/protected tabs, or check ColorOS screen-share protection"
+        const val CAPTURE_BLOCKED_SINGLE_APP_STATUS =
+            "Single-App capture blocked screen — stop and re-grant capture choosing 'Entire screen'"
         const val NOVELTY_SPRITE_HINT =
             "Board found, but custom piece artwork has low confidence — switch to standard 2D pieces (Neo/Classic) for reliable tracking"
 
@@ -3357,6 +3565,7 @@ class AnalysisStateMachine(
 
         fun isPlausibleInitialCalibrationFen(fen: String): Boolean {
             val pieces = FenValidator.parseFenPlacement(fen) ?: return false
+            if (FenifyBoardReader.isUpsideDownBoardPlacement(pieces)) return false
             val wk = pieces.count { it == 'K' }
             val bk = pieces.count { it == 'k' }
             if (wk != 1 || bk != 1) return false

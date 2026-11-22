@@ -39,6 +39,7 @@ interface FrameReaderHandle : AutoCloseable {
     val surface: Surface?
     fun acquireLatestImageCopy(allocateOrReuse: (Int) -> ByteBuffer): AcquiredBufferResult?
     fun setOnImageAvailableListener(listener: (() -> Unit)?)
+    fun drainPendingImages() {}
 }
 
 data class AcquiredBufferResult(
@@ -116,6 +117,10 @@ class AndroidFrameReaderFactory : FrameReaderFactory {
                 } else {
                     reader.setOnImageAvailableListener({ listener() }, handler)
                 }
+            }
+
+            override fun drainPendingImages() {
+                runCatching { reader.acquireLatestImage()?.close() }
             }
 
             override fun close() {
@@ -478,6 +483,14 @@ class ScreenCapturePipeline(
         if (notifyStateMachine) {
             stateMachine?.onProjectionStopped()
             stoppedCallback?.invoke()
+        }
+    }
+
+    override fun invalidateCachedFrame() {
+        synchronized(pipelineLock) {
+            cachedSlot = null
+            lastReturnedSeq = frameSeq
+            frameReader?.drainPendingImages()
         }
     }
 

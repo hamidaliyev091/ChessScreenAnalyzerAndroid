@@ -305,7 +305,8 @@ class YoloBoardLocator(
                 }
                 readMeanConf = read.meanConfidence
                 readPieces = read.pieceChars.count { it != null }
-                readValidPl = FenValidator.validatePlacement(read.pieceChars).isValid
+                readValidPl = FenValidator.validatePlacement(read.pieceChars).isValid &&
+                    !FenifyBoardReader.isUpsideDownBoardPlacement(read.pieceChars)
                 val acceptable = readValidPl ||
                     readMeanConf >= 0.55f ||
                     (readPieces in 0..36 && gridScore >= 0.40f && readMeanConf >= 0.45f)

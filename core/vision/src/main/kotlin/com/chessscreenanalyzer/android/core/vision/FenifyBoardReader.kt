@@ -142,10 +142,11 @@ class FenifyBoardReader(
         if (!backend.isReady()) return null
 
         if (orientation == BoardOrientation.BLACK_BOTTOM) {
-            val (pieces, confs, probs, latMs) = inferSingle(
+            val (decodedPieces, confs, probs, latMs) = inferSingle(
                 rgba, imgWidth, imgHeight, rowStride, pixelStride, cropRect,
                 blackBottomFlip = true, sourceIsBgr = sourceIsBgr,
             )
+            val pieces = repairInvalidPlacementFromProbs(decodedPieces, probs)
             val verified = PieceColorVerifier.verifyAndCorrect(
                 rgba = rgba,
                 imgWidth = imgWidth,
@@ -173,10 +174,11 @@ class FenifyBoardReader(
             )
         }
 
-        val (rawPieces, rawConfs, rawProbs, lat1) = inferSingle(
+        val (decodedRawPieces, rawConfs, rawProbs, lat1) = inferSingle(
             rgba, imgWidth, imgHeight, rowStride, pixelStride, cropRect,
             blackBottomFlip = false, sourceIsBgr = sourceIsBgr,
         )
+        val repairedRawPieces = repairInvalidPlacementFromProbs(decodedRawPieces, rawProbs)
         if (orientation == BoardOrientation.WHITE_BOTTOM) {
             val verified = PieceColorVerifier.verifyAndCorrect(
                 rgba = rgba,
@@ -185,7 +187,7 @@ class FenifyBoardReader(
                 rowStride = rowStride,
                 pixelStride = pixelStride,
                 cropRect = cropRect,
-                pieceChars = rawPieces,
+                pieceChars = repairedRawPieces,
                 squareConfidences = rawConfs,
                 squareProbs64x13 = rawProbs,
                 resolvedOrientation = BoardOrientation.WHITE_BOTTOM,
@@ -205,43 +207,71 @@ class FenifyBoardReader(
             )
         }
 
-        // AUTO orientation: spatial piece distribution + placement validity check
-        val inferred = inferOrientationFromPieces(rawPieces, fallbackOrientation)
+        // AUTO orientation: whole-board color verification + screen-row center-of-mass + sanity guard
+        val verifiedRaw = PieceColorVerifier.verifyAndCorrect(
+            rgba = rgba,
+            imgWidth = imgWidth,
+            imgHeight = imgHeight,
+            rowStride = rowStride,
+            pixelStride = pixelStride,
+            cropRect = cropRect,
+            pieceChars = repairedRawPieces,
+            squareConfidences = rawConfs,
+            squareProbs64x13 = rawProbs,
+            resolvedOrientation = BoardOrientation.WHITE_BOTTOM,
+            sourceIsBgr = sourceIsBgr,
+        )
+        val rawPieces = verifiedRaw.correctedPieces
+        val dist = computeScreenRowDistribution(rawPieces)
+        val inferred = inferOrientationFromDistribution(dist, fallbackOrientation)
         val rawValid = FenValidator.validatePlacement(rawPieces).isValid
+        val rawUpsideDown = isUpsideDownBoardPlacement(rawPieces)
         val rawMean = rawConfs.average().toFloat()
 
-        if (inferred == BoardOrientation.BLACK_BOTTOM || !rawValid) {
-            val (flipPieces, flipConfs, flipProbs, lat2) = inferSingle(
+        val allowFlipPass = when {
+            dist.strongOrientation == BoardOrientation.WHITE_BOTTOM -> false
+            dist.strongOrientation == BoardOrientation.BLACK_BOTTOM -> true
+            rawUpsideDown -> true
+            inferred == BoardOrientation.BLACK_BOTTOM || !rawValid -> true
+            else -> false
+        }
+
+        if (allowFlipPass) {
+            val (decodedFlipPieces, flipConfs, flipProbs, lat2) = inferSingle(
                 rgba, imgWidth, imgHeight, rowStride, pixelStride, cropRect,
                 blackBottomFlip = true, sourceIsBgr = sourceIsBgr,
             )
+            val repairedFlipPieces = repairInvalidPlacementFromProbs(decodedFlipPieces, flipProbs)
+            val verifiedFlip = PieceColorVerifier.verifyAndCorrect(
+                rgba = rgba,
+                imgWidth = imgWidth,
+                imgHeight = imgHeight,
+                rowStride = rowStride,
+                pixelStride = pixelStride,
+                cropRect = cropRect,
+                pieceChars = repairedFlipPieces,
+                squareConfidences = flipConfs,
+                squareProbs64x13 = flipProbs,
+                resolvedOrientation = BoardOrientation.BLACK_BOTTOM,
+                sourceIsBgr = sourceIsBgr,
+            )
+            val flipPieces = verifiedFlip.correctedPieces
             val flipValid = FenValidator.validatePlacement(flipPieces).isValid
+            val flipUpsideDown = isUpsideDownBoardPlacement(flipPieces)
             val flipMean = flipConfs.average().toFloat()
             val totalLat = lat1 + lat2
 
-            val useFlipped = when {
+            val useFlipped = !flipUpsideDown && when {
+                dist.strongOrientation == BoardOrientation.BLACK_BOTTOM -> flipValid || !rawValid || rawUpsideDown
                 inferred == BoardOrientation.BLACK_BOTTOM && (flipValid || !rawValid) -> true
                 !rawValid && flipValid -> true
                 !rawValid && !flipValid && flipMean > rawMean + 0.05f -> true
                 else -> false
             }
             if (useFlipped) {
-                val verified = PieceColorVerifier.verifyAndCorrect(
-                    rgba = rgba,
-                    imgWidth = imgWidth,
-                    imgHeight = imgHeight,
-                    rowStride = rowStride,
-                    pixelStride = pixelStride,
-                    cropRect = cropRect,
-                    pieceChars = flipPieces,
-                    squareConfidences = flipConfs,
-                    squareProbs64x13 = flipProbs,
-                    resolvedOrientation = BoardOrientation.BLACK_BOTTOM,
-                    sourceIsBgr = sourceIsBgr,
-                )
                 return NeuralBoardRead(
-                    pieceChars = verified.correctedPieces,
-                    screenPieces = verified.correctedScreenPieces,
+                    pieceChars = flipPieces,
+                    screenPieces = verifiedFlip.correctedScreenPieces,
                     squareConfidences = flipConfs,
                     squareProbs64x13 = flipProbs,
                     meanConfidence = flipMean,
@@ -249,27 +279,14 @@ class FenifyBoardReader(
                     resolvedOrientation = BoardOrientation.BLACK_BOTTOM,
                     latencyMs = totalLat,
                     provider = backend.providerName,
-                    ambiguousColorSquares = verified.ambiguousSquares,
+                    ambiguousColorSquares = verifiedFlip.ambiguousSquares,
                 )
             }
         }
 
-        val verified = PieceColorVerifier.verifyAndCorrect(
-            rgba = rgba,
-            imgWidth = imgWidth,
-            imgHeight = imgHeight,
-            rowStride = rowStride,
-            pixelStride = pixelStride,
-            cropRect = cropRect,
-            pieceChars = rawPieces,
-            squareConfidences = rawConfs,
-            squareProbs64x13 = rawProbs,
-            resolvedOrientation = BoardOrientation.WHITE_BOTTOM,
-            sourceIsBgr = sourceIsBgr,
-        )
         return NeuralBoardRead(
-            pieceChars = verified.correctedPieces,
-            screenPieces = verified.correctedScreenPieces,
+            pieceChars = rawPieces,
+            screenPieces = verifiedRaw.correctedScreenPieces,
             squareConfidences = rawConfs,
             squareProbs64x13 = rawProbs,
             meanConfidence = rawMean,
@@ -277,7 +294,7 @@ class FenifyBoardReader(
             resolvedOrientation = BoardOrientation.WHITE_BOTTOM,
             latencyMs = lat1,
             provider = backend.providerName,
-            ambiguousColorSquares = verified.ambiguousSquares,
+            ambiguousColorSquares = verifiedRaw.ambiguousSquares,
         )
     }
 
@@ -410,6 +427,99 @@ class FenifyBoardReader(
             return Triple(grid, confs, fenProbs)
         }
 
+        data class ScreenRowDistribution(
+            val avgWhiteRow: Double,
+            val avgBlackRow: Double,
+            val whiteCount: Int,
+            val blackCount: Int,
+            val weightedScore: Double,
+            val strongOrientation: BoardOrientation?,
+        )
+
+        fun computeScreenRowDistribution(screenPieces: List<Char?>): ScreenRowDistribution {
+            if (screenPieces.size != 64) {
+                return ScreenRowDistribution(
+                    avgWhiteRow = 3.5,
+                    avgBlackRow = 3.5,
+                    whiteCount = 0,
+                    blackCount = 0,
+                    weightedScore = 0.0,
+                    strongOrientation = null,
+                )
+            }
+
+            var score = 0.0
+            var wWeightedRowSum = 0.0
+            var wWeightSum = 0.0
+            var wCount = 0
+            var bWeightedRowSum = 0.0
+            var bWeightSum = 0.0
+            var bCount = 0
+
+            for (idx in 0 until 64) {
+                val ch = screenPieces[idx] ?: continue
+                val r = idx / 8
+                val centered = r - 3.5
+                val weight = when (ch.lowercaseChar()) {
+                    'k' -> 1.5
+                    'p' -> 1.3
+                    else -> 1.0
+                }
+                if (ch.isUpperCase()) {
+                    score += centered * weight
+                    wWeightedRowSum += r * weight
+                    wWeightSum += weight
+                    wCount++
+                } else {
+                    score -= centered * weight
+                    bWeightedRowSum += r * weight
+                    bWeightSum += weight
+                    bCount++
+                }
+            }
+
+            val avgWhiteRow = if (wWeightSum > 0.0) wWeightedRowSum / wWeightSum else 3.5
+            val avgBlackRow = if (bWeightSum > 0.0) bWeightedRowSum / bWeightSum else 3.5
+            val strongOrientation = if (wCount > 0 && bCount > 0) {
+                when {
+                    avgWhiteRow > avgBlackRow + 0.8 -> BoardOrientation.WHITE_BOTTOM
+                    avgBlackRow > avgWhiteRow + 0.8 -> BoardOrientation.BLACK_BOTTOM
+                    else -> null
+                }
+            } else {
+                null
+            }
+
+            return ScreenRowDistribution(
+                avgWhiteRow = avgWhiteRow,
+                avgBlackRow = avgBlackRow,
+                whiteCount = wCount,
+                blackCount = bCount,
+                weightedScore = score,
+                strongOrientation = strongOrientation,
+            )
+        }
+
+        fun inferOrientationFromDistribution(
+            dist: ScreenRowDistribution,
+            fallback: BoardOrientation = BoardOrientation.WHITE_BOTTOM,
+        ): BoardOrientation {
+            val fb = if (fallback == BoardOrientation.WHITE_BOTTOM || fallback == BoardOrientation.BLACK_BOTTOM) {
+                fallback
+            } else {
+                BoardOrientation.WHITE_BOTTOM
+            }
+            if (dist.strongOrientation != null) return dist.strongOrientation
+            if (dist.weightedScore >= 0.8) return BoardOrientation.WHITE_BOTTOM
+            if (dist.weightedScore <= -0.8) return BoardOrientation.BLACK_BOTTOM
+            if (dist.whiteCount > 0 && dist.blackCount > 0) {
+                val meanDiff = dist.avgWhiteRow - dist.avgBlackRow
+                if (meanDiff >= 0.4) return BoardOrientation.WHITE_BOTTOM
+                if (meanDiff <= -0.4) return BoardOrientation.BLACK_BOTTOM
+            }
+            return fb
+        }
+
         fun inferOrientationFromPieces(
             screenPieces: List<Char?>,
             fallback: BoardOrientation = BoardOrientation.WHITE_BOTTOM,
@@ -420,41 +530,127 @@ class FenifyBoardReader(
                 BoardOrientation.WHITE_BOTTOM
             }
             if (screenPieces.size != 64) return fb
+            return inferOrientationFromDistribution(computeScreenRowDistribution(screenPieces), fb)
+        }
 
-            var score = 0.0
-            var wSum = 0.0
-            var wCount = 0
-            var bSum = 0.0
-            var bCount = 0
+        /**
+         * Sanity check rejecting impossible 180°-inverted FEN placements where White pawns sit on
+         * rank 7 (`row 1`) and Black pawns sit on rank 2 (`row 6`), or kings sit inverted alongside >= 5 pawns.
+         */
+        fun isUpsideDownBoardPlacement(pieceChars: List<Char?>): Boolean {
+            if (pieceChars.size != 64) return false
+            var whitePawnsOnRank7 = 0
+            var blackPawnsOnRank2 = 0
+            var whiteKingRow = -1
+            var blackKingRow = -1
 
             for (idx in 0 until 64) {
-                val ch = screenPieces[idx] ?: continue
+                val ch = pieceChars[idx] ?: continue
                 val r = idx / 8
-                val centered = r - 3.5
-                val weight = when (ch.lowercaseChar()) {
-                    'k' -> 1.4
-                    'p' -> 1.1
-                    else -> 0.7
-                }
-                if (ch.isUpperCase()) {
-                    score += centered * weight
-                    wSum += r
-                    wCount++
-                } else {
-                    score -= centered * weight
-                    bSum += r
-                    bCount++
+                when (ch) {
+                    'P' -> if (r == 1) whitePawnsOnRank7++
+                    'p' -> if (r == 6) blackPawnsOnRank2++
+                    'K' -> whiteKingRow = r
+                    'k' -> blackKingRow = r
                 }
             }
 
-            if (score >= 0.8) return BoardOrientation.WHITE_BOTTOM
-            if (score <= -0.8) return BoardOrientation.BLACK_BOTTOM
-            if (wCount > 0 && bCount > 0) {
-                val meanDiff = (wSum / wCount) - (bSum / bCount)
-                if (meanDiff >= 0.4) return BoardOrientation.WHITE_BOTTOM
-                if (meanDiff <= -0.4) return BoardOrientation.BLACK_BOTTOM
+            if (whitePawnsOnRank7 >= 4 && blackPawnsOnRank2 >= 4) {
+                return true
             }
-            return fb
+            if ((whitePawnsOnRank7 >= 5 || blackPawnsOnRank2 >= 5) &&
+                whiteKingRow in 0..1 &&
+                blackKingRow in 6..7
+            ) {
+                return true
+            }
+            return false
+        }
+
+        /**
+         * Repairs up to 2 local placement violations (back-rank pawns or duplicate kings) using
+         * the classifier's probability matrix when a clean legal placement exists.
+         */
+        fun repairInvalidPlacementFromProbs(
+            pieceChars: List<Char?>,
+            squareProbs64x13: Array<FloatArray>,
+        ): List<Char?> {
+            if (pieceChars.size != 64 || squareProbs64x13.size != 64) return pieceChars
+            if (FenValidator.validatePlacement(pieceChars).isValid) return pieceChars
+            val pieceCount = pieceChars.count { it != null }
+            if (pieceCount !in 2..32) return pieceChars
+
+            val violations = LinkedHashSet<Int>()
+            val wkIndices = ArrayList<Int>(2)
+            val bkIndices = ArrayList<Int>(2)
+
+            for (idx in 0 until 64) {
+                val ch = pieceChars[idx] ?: continue
+                if ((idx < 8 || idx >= 56) && (ch == 'P' || ch == 'p')) {
+                    violations.add(idx)
+                }
+                if (ch == 'K') wkIndices.add(idx)
+                if (ch == 'k') bkIndices.add(idx)
+            }
+
+            if (wkIndices.size > 1) {
+                val keepIdx = wkIndices.maxByOrNull { squareProbs64x13[it][6] }
+                for (idx in wkIndices) {
+                    if (idx != keepIdx) violations.add(idx)
+                }
+            }
+            if (bkIndices.size > 1) {
+                val keepIdx = bkIndices.maxByOrNull { squareProbs64x13[it][12] }
+                for (idx in bkIndices) {
+                    if (idx != keepIdx) violations.add(idx)
+                }
+            }
+
+            if (violations.isEmpty() || violations.size > 2) return pieceChars
+
+            val repaired = pieceChars.toMutableList()
+            for (idx in violations) {
+                repaired[idx] = null
+            }
+
+            for (idx in violations) {
+                val probs = squareProbs64x13[idx]
+                if (probs.size < 13) return pieceChars
+                val onBackRank = idx < 8 || idx >= 56
+                val wasBackRankPawn = onBackRank && (pieceChars[idx] == 'P' || pieceChars[idx] == 'p')
+                val hasWk = repaired.any { it == 'K' }
+                val hasBk = repaired.any { it == 'k' }
+
+                var bestCls = -1
+                var bestProb = -1f
+                var bestNonEmptyCls = -1
+                var bestNonEmptyProb = -1f
+
+                for (cls in 0 until 13) {
+                    val candChar = READER_CLASSES[cls]
+                    if (onBackRank && (candChar == 'P' || candChar == 'p')) continue
+                    if (hasWk && candChar == 'K') continue
+                    if (hasBk && candChar == 'k') continue
+                    val p = probs[cls]
+                    if (p > bestProb) {
+                        bestProb = p
+                        bestCls = cls
+                    }
+                    if (candChar != null && p > bestNonEmptyProb) {
+                        bestNonEmptyProb = p
+                        bestNonEmptyCls = cls
+                    }
+                }
+
+                if (bestCls < 0) return pieceChars
+                repaired[idx] = when {
+                    bestProb >= 0.05f -> READER_CLASSES[bestCls]
+                    wasBackRankPawn && bestNonEmptyCls >= 0 && bestNonEmptyProb >= 0.02f -> READER_CLASSES[bestNonEmptyCls]
+                    else -> return pieceChars
+                }
+            }
+
+            return if (FenValidator.validatePlacement(repaired).isValid) repaired else pieceChars
         }
 
         /** Return probability of [pieceChar] at algebraic square [squareName] (e.g. "g1"). */

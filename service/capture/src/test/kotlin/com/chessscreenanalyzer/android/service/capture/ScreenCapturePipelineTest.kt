@@ -86,6 +86,10 @@ class ScreenCapturePipelineTest {
             this.listener = listener
         }
 
+        override fun drainPendingImages() {
+            queuedFrames.clear()
+        }
+
         override fun close() {
             closed = true
         }
@@ -303,5 +307,42 @@ class ScreenCapturePipelineTest {
         assertTrue(pipeline.singleAppDetected.value)
         assertFalse(sm.telemetry.value.autoclickArmed)
         assertTrue(warnings.any { it?.contains("Single-App", ignoreCase = true) == true })
+    }
+
+    @Test
+    fun `invalidateCachedFrame purges stale black frame and drains pending images`() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val metrics = FakeMetricsProvider(ScreenRect(0, 0, 120, 120))
+        val createdReaders = ArrayList<FakeReaderHandle>()
+        val pipeline = ScreenCapturePipeline(
+            context = ctx,
+            displayMetricsProvider = metrics,
+            frameReaderFactory = object : FrameReaderFactory {
+                override fun create(width: Int, height: Int, handler: Handler?): FrameReaderHandle =
+                    FakeReaderHandle(width, height).also { createdReaders.add(it) }
+            },
+        )
+
+        pipeline.startWithHandlesForTest()
+        val reader = createdReaders.single()
+
+        // Acquire solid-black probe/FLAG_SECURE frame into cache, plus queue another stale black frame
+        reader.enqueueRgba(ByteArray(120 * 120 * 4) { 0 }, timestampNs = 10_000L)
+        pipeline.acquireLatestFrame()!!.close()
+        reader.enqueueRgba(ByteArray(120 * 120 * 4) { 0 }, timestampNs = 11_000L)
+
+        // Purge cache + drain pending ImageReader queue -> static LTPO acquire returns null instead of black cache
+        pipeline.invalidateCachedFrame()
+        assertNull(pipeline.acquireLatestFrame())
+
+        // Fresh lit frame arrives cleanly
+        reader.enqueueRgba(ByteArray(120 * 120 * 4) { 180.toByte() }, timestampNs = 20_000L)
+        val lit = pipeline.acquireLatestFrame()
+        assertNotNull(lit)
+        lit!!.use {
+            assertEquals(20_000L, it.timestampNs)
+            assertEquals(180, it.buffer.get(0).toInt() and 0xFF)
+        }
+        pipeline.stopCapture()
     }
 }
