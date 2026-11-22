@@ -40,6 +40,7 @@ data class ChessConfig(
     val promotionProfile: PromotionProfile = PromotionProfile.AUTO,
     val autoQueen: Boolean = false,
     val confirmOpenBoardTap: Boolean = false,
+    val adaptiveClockEnabled: Boolean = true,
 ) {
     fun sanitized(): ChessConfig = copy(
         threads = threads.coerceIn(1, 16),

@@ -63,6 +63,7 @@ import com.chessscreenanalyzer.android.core.model.AnalysisLine
 import com.chessscreenanalyzer.android.core.model.AnalysisResult
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.ChessConfig
+import com.chessscreenanalyzer.android.core.model.ClockTurnState
 import com.chessscreenanalyzer.android.core.model.FlagSecureMode
 import com.chessscreenanalyzer.android.core.model.MachineState
 import com.chessscreenanalyzer.android.core.model.ScreenRect
@@ -278,6 +279,12 @@ fun TopTelemetryBar(
                 }
                 TelemetryChip(backendLabel, MatteObsidianColors.Sky)
                 TelemetryChip("$fpsStr · $latStr", MatteObsidianColors.TextSecondary)
+                val clockAccent = when (telemetry.clockTurnState) {
+                    ClockTurnState.MY_CLOCK_ACTIVE -> MatteObsidianColors.Emerald
+                    ClockTurnState.OPPONENT_CLOCK_ACTIVE -> MatteObsidianColors.Amber
+                    ClockTurnState.UNKNOWN -> MatteObsidianColors.TextSecondary
+                }
+                TelemetryChip(telemetry.clockLabel, clockAccent)
                 if (flagSecureMode != FlagSecureMode.UNKNOWN) {
                     val secShort = when (flagSecureMode) {
                         FlagSecureMode.PASS_THROUGH -> "SECURE:OK"

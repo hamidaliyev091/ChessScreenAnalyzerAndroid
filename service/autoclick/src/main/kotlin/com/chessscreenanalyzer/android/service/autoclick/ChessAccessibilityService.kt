@@ -90,12 +90,22 @@ object AccessibilityBridge {
         }
     }
 
+    fun isTransientSystemPackage(packageName: String?): Boolean {
+        val pkg = packageName?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return true
+        return pkg == "android" ||
+            pkg == "com.android.systemui" ||
+            pkg == "com.oplus.uxdesign" ||
+            pkg.contains(".inputmethod.") ||
+            pkg.contains("honeyboard")
+    }
+
     /**
      * Update foreground package tracking from `TYPE_WINDOW_STATE_CHANGED` and notify
      * registered app-switch listeners if the user navigated away from a chess surface.
      */
     fun onForegroundPackageChanged(packageName: String?, ownPackageName: String? = null) {
         val cleanPkg = packageName?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        if (isTransientSystemPackage(cleanPkg)) return
         val prev = _foregroundPackage.value
         val prevWasChess = isChessAppPackage(prev)
         val prevWasBrowser = isBrowserPackage(prev)

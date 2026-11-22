@@ -164,6 +164,12 @@ fun SettingsScreen(
                             checked = cfg.showWdl,
                             onCheckedChange = { c -> actions.onUpdateConfig { it.copy(showWdl = c) } },
                         )
+                        SwitchSettingRow(
+                            title = "Adaptive Clock & Turn Guard",
+                            subtitle = "Reads live game clocks to scale movetime and prevent false turn-flip premoves",
+                            checked = cfg.adaptiveClockEnabled,
+                            onCheckedChange = { c -> actions.onUpdateConfig { it.copy(adaptiveClockEnabled = c) } },
+                        )
                     }
                 }
 
@@ -312,6 +318,12 @@ fun SettingsScreen(
                             subtitle = "Safety interlock: requires pressing Arm before every session",
                             checked = cfg.requireArm,
                             onCheckedChange = { c -> actions.onUpdateConfig { it.copy(requireArm = c) } },
+                        )
+                        SwitchSettingRow(
+                            title = "Adaptive Clock & Turn Guard",
+                            subtitle = "Blocks autoclick while opponent clock is running and speeds up in <20s scrambles",
+                            checked = cfg.adaptiveClockEnabled,
+                            onCheckedChange = { c -> actions.onUpdateConfig { it.copy(adaptiveClockEnabled = c) } },
                         )
                         IntSliderSetting(
                             label = "Timing Jitter",

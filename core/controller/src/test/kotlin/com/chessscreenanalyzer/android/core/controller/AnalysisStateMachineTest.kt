@@ -8,6 +8,8 @@ import com.chessscreenanalyzer.android.core.model.AnalysisResult
 import com.chessscreenanalyzer.android.core.model.AppMode
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.ChessConfig
+import com.chessscreenanalyzer.android.core.model.ClockSnapshot
+import com.chessscreenanalyzer.android.core.model.ClockTurnState
 import com.chessscreenanalyzer.android.core.model.FlagSecureMode
 import com.chessscreenanalyzer.android.core.model.GestureStyle
 import com.chessscreenanalyzer.android.core.model.MachineState
@@ -1267,5 +1269,200 @@ class AnalysisStateMachineTest {
         assertEquals(MachineState.CALIBRATE, sm.state.value)
         assertEquals(1, engine.startCalls)
         assertTrue(engine.isRunning)
+    }
+
+    @Test
+    fun `arming once stays continuously active across 3 consecutive opponent moves without re-arming`() = runTest {
+        val tracker = ScriptedTracker()
+        val dispatcher = FakeMoveDispatcher()
+        val engine = FakeEnginePort()
+        val sm = AnalysisStateMachine(
+            frameSource = FakeFrameSource(persistentFallback = solidRgbaFrame()),
+            moveDispatcher = dispatcher,
+            enginePort = engine,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(
+                mode = AppMode.OVERLAY,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                stabilityFrames = 1,
+                delaySeconds = 0f,
+                confidenceThreshold = 0.5f,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+            ioDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher,
+        )
+
+        val movesToPlay = listOf(
+            START_FEN to "e2e4",
+            "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2" to "g1f3",
+            "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3" to "f1b5",
+        )
+
+        // Arm once from OVERLAY mode -> must switch to AUTOCLICK and stay armed across all 3 moves
+        tracker.enqueueFen(movesToPlay[0].first)
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.setAutoclickArmed(true)
+        sm.processPendingCommands()
+        assertEquals(AppMode.AUTOCLICK, sm.configFlow.value.mode)
+        assertTrue(sm.telemetry.value.autoclickArmed)
+
+        for ((idx, pair) in movesToPlay.withIndex()) {
+            val (fen, bestUci) = pair
+            engine.bestMove = bestUci
+            val b = ChessBoard.fromFen(fen).apply { pushUci(bestUci) }
+            val postFen = b.fen()
+
+            if (idx > 0) {
+                tracker.enqueueFen(fen)
+                sm.stepOnce() // IDLE -> WAITING_OPPONENT
+                sm.stepOnce() // WAITING_OPPONENT -> DETECTED_MOVE
+            }
+            sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+            sm.stepOnce() // ANALYZING -> CLICKING
+            assertEquals("Move #$idx must enter CLICKING without re-arming", MachineState.CLICKING, sm.state.value)
+
+            tracker.enqueueFen(postFen)
+            sm.stepOnce() // CLICKING -> VERIFYING
+            sm.stepOnce() // VERIFYING -> IDLE
+            assertEquals(MachineState.IDLE, sm.state.value)
+            assertTrue("Must remain armed after move #$idx", sm.telemetry.value.autoclickArmed)
+        }
+
+        assertEquals(listOf("e2e4", "g1f3", "f1b5"), dispatcher.executedMoves.map { it.first })
+    }
+
+    @Test
+    fun `manual Rf6 during SHOWING_OVERLAY preserves black turn and rejects same-board flip`() = runTest {
+        val beforeRf6 = "6r1/8/p2R4/Pp5k/8/2P1K3/5P2/8 w - - 0 21"
+        val afterRf6 = "6r1/8/p4R2/Pp5k/8/2P1K3/5P2/8 b - - 1 21"
+        val tracker = ScriptedTracker()
+        val overlay = FakeOverlayController()
+        val dispatcher = FakeMoveDispatcher()
+        val engine = FakeEnginePort(bestMove = "d6f6")
+
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame(fillByte = 10.toByte()))
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            overlayController = overlay,
+            moveDispatcher = dispatcher,
+            enginePort = engine,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(
+                mode = AppMode.OVERLAY,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                stabilityFrames = 1,
+                delaySeconds = 0f,
+                dismissSeconds = 5.0f,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+            transientCooldownMs = 0L,
+            ioDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher,
+        )
+
+        tracker.enqueueFen(beforeRf6, beforeRf6)
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        sm.stepOnce() // ANALYZING -> SHOWING_OVERLAY
+        assertEquals(MachineState.SHOWING_OVERLAY, sm.state.value)
+
+        // User manually plays Rf6 while overlay is visible -> changed frames trigger dismiss to IDLE
+        frameSrc.pushFrame(solidRgbaFrame(fillByte = 120.toByte()))
+        frameSrc.pushFrame(solidRgbaFrame(fillByte = 120.toByte()))
+        tracker.enqueueFen(afterRf6)
+        sm.stepOnce() // SHOWING_OVERLAY dismisses -> IDLE
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertEquals(afterRf6, sm.telemetry.value.currentFen)
+
+        // Feed identical placement with falsely flipped 'w' turn -> must stay IDLE and never click
+        tracker.enqueueFen("6r1/8/p4R2/Pp5k/8/2P1K3/5P2/8 w - - 0 1")
+        sm.stepOnce()
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertTrue(dispatcher.executedMoves.isEmpty())
+    }
+
+    @Test
+    fun `single noisy jump frame is rejected by 3-frame NeuralBoardTracker gate`() {
+        val validPos = "6r1/8/p4R2/Pp5k/8/2P1K3/5P2/8 b - - 1 21"
+        val phantomPos = "6r1/8/p4R2/Pp5k/8/2N1PK2/5P2/1Q6 w - - 0 1"
+
+        val reader = FenifyBoardReader(
+            object : BoardReaderBackend {
+                private var idx = 0
+                private val seq = listOf(validPos, phantomPos, validPos)
+                override val providerName: String = "Fake"
+                override fun isReady(): Boolean = true
+                override fun run(inputTensor: FloatBuffer): FloatArray {
+                    val fen = seq[idx.coerceAtMost(seq.lastIndex)]
+                    idx++
+                    val pieces = FenValidator.parseFenPlacement(fen)!!
+                    val out = FloatArray(64 * 13) { 1e-4f }
+                    for (r in 0 until 8) {
+                        for (c in 0 until 8) {
+                            val sq = (7 - r) * 8 + c
+                            val ch = pieces[r * 8 + c]
+                            val clsId = FenifyBoardReader.READER_CLASSES.indexOf(ch)
+                            out[sq * 13 + clsId] = 0.99f
+                        }
+                    }
+                    return out
+                }
+            },
+        )
+        val tracker = NeuralBoardTracker(BoardOrientation.WHITE_BOTTOM, "w", reader)
+        val rgba = ByteBuffer.allocateDirect(400 * 400 * 4)
+        val crop = ScreenRect(0, 0, 400, 400)
+
+        assertEquals(validPos.substringBefore(' '), tracker.detect(rgba, 400, 400, 1600, 4, crop)?.substringBefore(' '))
+        assertNull("1st noisy jump frame must be rejected", tracker.detect(rgba, 400, 400, 1600, 4, crop))
+        assertEquals("Tracked board must remain intact", validPos.substringBefore(' '), tracker.detect(rgba, 400, 400, 1600, 4, crop)?.substringBefore(' '))
+    }
+
+    @Test
+    fun `OPPONENT_CLOCK_ACTIVE blocks autoclick even on forced white-to-move FEN`() = runTest {
+        val forcedWhiteFen = "6r1/8/p4R2/Pp5k/8/2P1K3/5P2/8 w - - 0 1"
+        val tracker = ScriptedTracker()
+        val dispatcher = FakeMoveDispatcher()
+        val engine = FakeEnginePort(bestMove = "f6a6")
+        val sm = AnalysisStateMachine(
+            frameSource = FakeFrameSource(persistentFallback = solidRgbaFrame()),
+            moveDispatcher = dispatcher,
+            enginePort = engine,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(
+                mode = AppMode.AUTOCLICK,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                stabilityFrames = 1,
+                delaySeconds = 0f,
+                adaptiveClockEnabled = true,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+            ioDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher,
+        )
+
+        sm.setClockSnapshotForTest(
+            ClockSnapshot(
+                myTimeMs = 120_000L,
+                opponentTimeMs = 115_000L,
+                turnState = ClockTurnState.OPPONENT_CLOCK_ACTIVE,
+                myFormatted = "02:00",
+                opponentFormatted = "01:55",
+            ),
+        )
+
+        tracker.enqueueFen(forcedWhiteFen)
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.setAutoclickArmed(true)
+        sm.processPendingCommands()
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        sm.stepOnce() // ANALYZING -> blocked back to IDLE (never enters CLICKING!)
+
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertTrue(dispatcher.executedMoves.isEmpty())
     }
 }

@@ -25,4 +25,8 @@ data class TelemetrySnapshot(
     val paused: Boolean = false,
     val engineRunning: Boolean = false,
     val thermalStatus: String = "NONE",
+    val myClockMs: Long? = null,
+    val opponentClockMs: Long? = null,
+    val clockTurnState: ClockTurnState = ClockTurnState.UNKNOWN,
+    val clockLabel: String = "Clock: —",
 )

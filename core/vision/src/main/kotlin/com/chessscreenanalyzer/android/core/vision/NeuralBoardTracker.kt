@@ -6,6 +6,7 @@ import com.chessscreenanalyzer.android.core.chess.FenValidator
 import com.chessscreenanalyzer.android.core.chess.Piece
 import com.chessscreenanalyzer.android.core.chess.SquareIndex
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
+import com.chessscreenanalyzer.android.core.model.ClockTurnState
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import java.nio.ByteBuffer
 
@@ -13,14 +14,16 @@ import java.nio.ByteBuffer
  * 1:1 port of desktop `NeuralBoardDetector`:
  * - Frame-1 mid-game direct attach via `BoardDiffMatcher.inferCastlingRights`
  * - 1-ply legal move match
- * - Flipped-turn 1-ply auto-correction (`ep = null`)
+ * - Flipped-turn 1-ply auto-correction (`ep = null`), guarded against false same-board flips
  * - Pruned 2-ply legal move match
- * - High-confidence (`startingPos` or `mean >= 0.82 && min >= 0.50`) or 2-frame jump adoption
+ * - High-confidence (`mean >= 0.85 && min >= 0.50`) >= 3-frame debounced jump adoption
  */
 class NeuralBoardTracker(
     orientation: BoardOrientation = BoardOrientation.AUTO,
     preferredTurn: String = "w",
     private val reader: FenifyBoardReader? = null,
+    private val jumpStabilityFrames: Int = 3,
+    private val jumpMinMeanConfidence: Float = 0.85f,
 ) {
     private var configuredOrientation: BoardOrientation = orientation
     var resolvedOrientation: BoardOrientation =
@@ -45,6 +48,14 @@ class NeuralBoardTracker(
     private var expectedPromotion: Char? = null
     private var pendingJumpKey: String? = null
     private var pendingJumpCount: Int = 0
+    private var clockTurnHint: ClockTurnState = ClockTurnState.UNKNOWN
+    private var turnConfirmedByMove: Boolean = false
+    private var pendingFlippedPlacement: String? = null
+    private var pendingFlippedCount: Int = 0
+
+    fun setClockTurnHint(state: ClockTurnState) {
+        clockTurnHint = state
+    }
 
     val providerShort: String
         get() = reader?.provider.orEmpty()
@@ -81,6 +92,9 @@ class NeuralBoardTracker(
         expectedPromotion = null
         pendingJumpKey = null
         pendingJumpCount = 0
+        turnConfirmedByMove = false
+        pendingFlippedPlacement = null
+        pendingFlippedCount = 0
         if (configuredOrientation != BoardOrientation.AUTO) {
             resolvedOrientation = configuredOrientation
         }
@@ -153,20 +167,30 @@ class NeuralBoardTracker(
         // Frame 1 direct attach (no move 0-2 restriction)
         val currentBoard = board
         if (currentBoard == null) {
-            val initBoard = buildInitialBoard(read.pieceChars) ?: return null
+            val initTurn = when (clockTurnHint) {
+                ClockTurnState.MY_CLOCK_ACTIVE -> preferredTurn
+                ClockTurnState.OPPONENT_CLOCK_ACTIVE -> if (preferredTurn == "w") "b" else "w"
+                ClockTurnState.UNKNOWN -> null
+            }
+            val initBoard = buildInitialBoard(read.pieceChars, initTurn) ?: return null
             board = initBoard
             calibrated = true
             lastPieceChars = read.pieceChars
             lastFen = initBoard.fen()
             pendingJumpKey = null
             pendingJumpCount = 0
+            pendingFlippedPlacement = null
+            pendingFlippedCount = 0
+            turnConfirmedByMove = false
             return lastFen
         }
 
-        // Same placement as tracked board
+        // Same placement as tracked board: never flip sideToMove on identical placement
         if (BoardDiffMatcher.placementMatchesBoard(read.pieceChars, currentBoard)) {
             pendingJumpKey = null
             pendingJumpCount = 0
+            pendingFlippedPlacement = null
+            pendingFlippedCount = 0
             lastPieceChars = read.pieceChars
             return lastFen
         }
@@ -174,44 +198,75 @@ class NeuralBoardTracker(
         // 1-ply legal move
         val onePly = BoardDiffMatcher.matchOnePly(currentBoard, placement)
         if (onePly != null) {
+            turnConfirmedByMove = true
             return commitBoard(onePly, read.pieceChars)
         }
 
-        // Flipped-turn 1-ply auto-correction (fixes initial turn guess after mid-game attach)
-        val flippedTurnBoard = currentBoard.copy().apply {
-            sideToMove = Piece.oppositeColor(sideToMove)
-            epSquare = SquareIndex.NO_SQUARE
-        }
-        if (FenValidator.validateBoard(flippedTurnBoard).isValid) {
-            val altNext = BoardDiffMatcher.matchOnePly(flippedTurnBoard, placement)
-            if (altNext != null) {
-                return commitBoard(altNext, read.pieceChars)
+        // Guarded flipped-turn 1-ply auto-correction
+        val prefColor = if (preferredTurn == "b") Piece.BLACK else Piece.WHITE
+        val clockBlocksFlip = clockTurnHint == ClockTurnState.OPPONENT_CLOCK_ACTIVE &&
+            currentBoard.sideToMove != prefColor
+        if (!clockBlocksFlip) {
+            val flippedTurnBoard = currentBoard.copy().apply {
+                sideToMove = Piece.oppositeColor(sideToMove)
+                epSquare = SquareIndex.NO_SQUARE
+            }
+            if (FenValidator.validateBoard(flippedTurnBoard).isValid) {
+                val altNext = BoardDiffMatcher.matchOnePly(flippedTurnBoard, placement)
+                if (altNext != null) {
+                    if (!turnConfirmedByMove) {
+                        turnConfirmedByMove = true
+                        return commitBoard(altNext, read.pieceChars)
+                    }
+                    if (placement == pendingFlippedPlacement) {
+                        pendingFlippedCount++
+                    } else {
+                        pendingFlippedPlacement = placement
+                        pendingFlippedCount = 1
+                    }
+                    if (pendingFlippedCount >= 2) {
+                        turnConfirmedByMove = true
+                        return commitBoard(altNext, read.pieceChars)
+                    }
+                    return null
+                }
             }
         }
+        pendingFlippedPlacement = null
+        pendingFlippedCount = 0
 
         // Pruned 2-ply legal move sequence
         val twoPly = BoardDiffMatcher.matchTwoPly(currentBoard, placement)
         if (twoPly != null) {
+            turnConfirmedByMove = true
             return commitBoard(twoPly, read.pieceChars)
         }
 
-        // Seamless position jump adoption (new game, takeback, puzzle switch, flip)
-        val jumpedBoard = buildInitialBoard(read.pieceChars) ?: return null
-        val highConfJump = placement == ChessBoard.STARTING_BOARD_FEN ||
-            (read.meanConfidence >= 0.82f && read.minConfidence >= 0.50f)
-
+        // Debounced position jump adoption (>= jumpStabilityFrames consecutive high-confidence frames)
+        val highConfJump = read.meanConfidence >= jumpMinMeanConfidence && read.minConfidence >= 0.50f
         if (!highConfJump) {
-            if (placement == pendingJumpKey) {
-                pendingJumpCount++
-            } else {
-                pendingJumpKey = placement
-                pendingJumpCount = 1
-            }
-            if (pendingJumpCount < 2) {
-                return null
-            }
+            pendingJumpKey = null
+            pendingJumpCount = 0
+            return null
         }
 
+        if (placement == pendingJumpKey) {
+            pendingJumpCount++
+        } else {
+            pendingJumpKey = placement
+            pendingJumpCount = 1
+        }
+        if (pendingJumpCount < jumpStabilityFrames.coerceAtLeast(1)) {
+            return null
+        }
+
+        val jumpTurn = when (clockTurnHint) {
+            ClockTurnState.MY_CLOCK_ACTIVE -> preferredTurn
+            ClockTurnState.OPPONENT_CLOCK_ACTIVE -> if (preferredTurn == "w") "b" else "w"
+            ClockTurnState.UNKNOWN -> null
+        }
+        val jumpedBoard = buildInitialBoard(read.pieceChars, jumpTurn) ?: return null
+        turnConfirmedByMove = false
         return commitBoard(jumpedBoard, read.pieceChars)
     }
 
@@ -293,14 +348,15 @@ class NeuralBoardTracker(
         }
     }
 
-    private fun buildInitialBoard(pieceChars: List<Char?>): ChessBoard? {
+    private fun buildInitialBoard(pieceChars: List<Char?>, turnOverride: String? = null): ChessBoard? {
         val placement = FenValidator.buildFen(pieceChars).substringBefore(' ')
-        if (placement == ChessBoard.STARTING_BOARD_FEN) {
+        if (placement == ChessBoard.STARTING_BOARD_FEN && (turnOverride == null || turnOverride == "w")) {
             return ChessBoard.startingPosition()
         }
         val castling = BoardDiffMatcher.inferCastlingRights(pieceChars)
-        val altTurn = if (preferredTurn == "w") "b" else "w"
-        for (turn in listOf(preferredTurn, altTurn)) {
+        val firstTurn = if (turnOverride == "w" || turnOverride == "b") turnOverride else preferredTurn
+        val altTurn = if (firstTurn == "w") "b" else "w"
+        for (turn in listOf(firstTurn, altTurn)) {
             val cand = FenValidator.buildFen(pieceChars, turn, castling, "-", 0, 1)
             if (!FenValidator.validate(cand).isValid) continue
             val b = ChessBoard.fromFenOrNull(cand)
@@ -317,6 +373,8 @@ class NeuralBoardTracker(
         expectedPromotion = null
         pendingJumpKey = null
         pendingJumpCount = 0
+        pendingFlippedPlacement = null
+        pendingFlippedCount = 0
         return fen
     }
 }

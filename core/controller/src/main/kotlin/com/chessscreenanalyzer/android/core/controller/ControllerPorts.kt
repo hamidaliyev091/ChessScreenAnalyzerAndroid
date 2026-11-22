@@ -4,6 +4,7 @@ import com.chessscreenanalyzer.android.core.chess.ChessBoard
 import com.chessscreenanalyzer.android.core.model.AnalysisResult
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.ChessConfig
+import com.chessscreenanalyzer.android.core.model.ClockTurnState
 import com.chessscreenanalyzer.android.core.model.FlagSecureMode
 import com.chessscreenanalyzer.android.core.model.PromotionProfile
 import com.chessscreenanalyzer.android.core.model.ScreenRect
@@ -189,6 +190,7 @@ interface BoardTrackerPort {
     fun setOrientation(orientation: BoardOrientation)
     fun setPreferredTurn(turn: String)
     fun setExpectedPromotion(piece: Char?)
+    fun setClockTurnHint(state: ClockTurnState) {}
     fun resetCalibration()
     fun currentBoard(): ChessBoard?
     fun inferOrientation(frame: CapturedFrame, region: ScreenRect): BoardOrientation?
@@ -233,6 +235,10 @@ class NeuralBoardTrackerPort(
 
     override fun setExpectedPromotion(piece: Char?) {
         tracker.setExpectedPromotion(piece)
+    }
+
+    override fun setClockTurnHint(state: ClockTurnState) {
+        tracker.setClockTurnHint(state)
     }
 
     override fun resetCalibration() {

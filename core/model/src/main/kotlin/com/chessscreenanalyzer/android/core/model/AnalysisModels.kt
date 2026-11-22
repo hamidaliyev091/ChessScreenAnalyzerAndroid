@@ -100,3 +100,27 @@ data class AnalysisResult(
         }
     }
 }
+
+@Serializable
+data class ClockSnapshot(
+    val myTimeMs: Long? = null,
+    val opponentTimeMs: Long? = null,
+    val turnState: ClockTurnState = ClockTurnState.UNKNOWN,
+    val myFormatted: String? = null,
+    val opponentFormatted: String? = null,
+) {
+    fun formatDashboardLabel(): String {
+        val timePart = myFormatted ?: opponentFormatted?.let { "opp $it" }
+        val turnPart = when (turnState) {
+            ClockTurnState.MY_CLOCK_ACTIVE -> "YOUR TURN"
+            ClockTurnState.OPPONENT_CLOCK_ACTIVE -> "OPPONENT"
+            ClockTurnState.UNKNOWN -> null
+        }
+        return when {
+            timePart != null && turnPart != null -> "Clock: $timePart · $turnPart"
+            timePart != null -> "Clock: $timePart"
+            turnPart != null -> "Clock: $turnPart"
+            else -> "Clock: —"
+        }
+    }
+}

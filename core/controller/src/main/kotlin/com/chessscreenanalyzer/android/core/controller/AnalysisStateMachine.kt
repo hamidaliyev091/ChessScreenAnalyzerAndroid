@@ -4,17 +4,21 @@ import com.chessscreenanalyzer.android.core.chess.BoardDiffMatcher
 import com.chessscreenanalyzer.android.core.chess.ChessBoard
 import com.chessscreenanalyzer.android.core.chess.Move
 import com.chessscreenanalyzer.android.core.chess.Piece
+import com.chessscreenanalyzer.android.core.engine.ClockTimeManager
 import com.chessscreenanalyzer.android.core.engine.StockfishUciClient
 import com.chessscreenanalyzer.android.core.engine.ThermalGovernor
 import com.chessscreenanalyzer.android.core.model.AnalysisResult
 import com.chessscreenanalyzer.android.core.model.AppMode
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.ChessConfig
+import com.chessscreenanalyzer.android.core.model.ClockSnapshot
+import com.chessscreenanalyzer.android.core.model.ClockTurnState
 import com.chessscreenanalyzer.android.core.model.FlagSecureMode
 import com.chessscreenanalyzer.android.core.model.GestureStyle
 import com.chessscreenanalyzer.android.core.model.MachineState
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import com.chessscreenanalyzer.android.core.model.TelemetrySnapshot
+import com.chessscreenanalyzer.android.core.vision.ClockDetector
 import com.chessscreenanalyzer.android.core.vision.FenifyBoardReader
 import com.chessscreenanalyzer.android.core.vision.FrameChangeDecision
 import com.chessscreenanalyzer.android.core.vision.FrameChangeDetector
@@ -75,6 +79,7 @@ class AnalysisStateMachine(
     private val verifyPollIntervalMs: Long = DEFAULT_VERIFY_POLL_INTERVAL_MS,
     private val maxVerifyRetries: Int = DEFAULT_MAX_VERIFY_RETRIES,
     private val maxDetectionFailures: Int = DEFAULT_MAX_DETECTION_FAILURES,
+    private val transientCooldownMs: Long = 400L,
     private val monotonicNowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
@@ -197,6 +202,20 @@ class AnalysisStateMachine(
     private var latestForegroundPackage: String? = null
     private var lastDisplayBounds: ScreenRect? = null
     private val emergencyAbortFlag = AtomicBoolean(false)
+    private val clockDetector = ClockDetector()
+    private var latestClockSnapshot: ClockSnapshot = ClockSnapshot()
+    @Volatile
+    private var forcedClockSnapshotForTest: ClockSnapshot? = null
+    private var transientIgnoreUntilMs: Long = 0L
+
+    fun setClockSnapshotForTest(snapshot: ClockSnapshot?) {
+        forcedClockSnapshotForTest = snapshot
+        latestClockSnapshot = snapshot ?: ClockSnapshot()
+        effectiveTracker?.setClockTurnHint(
+            if (config.adaptiveClockEnabled) latestClockSnapshot.turnState else ClockTurnState.UNKNOWN,
+        )
+        emitTelemetry(force = true)
+    }
 
     private var detectionFailures: Int = 0
     private var lowConfWarningActive: Boolean = false
@@ -629,6 +648,18 @@ class AnalysisStateMachine(
             executeOnAnalysisReady = false
             synchronized(safetyLock) { armedTargetPackage = null }
         } else {
+            autoplayLocked = false
+            verifyRetries = 0
+            promoSlotRetries = 0
+            retryPromoSlotOnly = false
+            if (config.mode != AppMode.AUTOCLICK) {
+                config = config.copy(mode = AppMode.AUTOCLICK).sanitized()
+                _configFlow.value = config
+                persistConfigQuietly(config)
+            }
+            if (currentState == MachineState.SHOWING_OVERLAY) {
+                clearOverlay()
+            }
             synchronized(safetyLock) {
                 val fg = latestForegroundPackage
                 armedTargetPackage = if (fg != null && fg != ownPackageName) fg else null
@@ -755,6 +786,15 @@ class AnalysisStateMachine(
 
     private fun handleForegroundPackageInternal(pkg: String?) {
         if (pkg == null) return
+        val lower = pkg.trim().lowercase(Locale.US)
+        if (lower == "android" || lower == "com.android.systemui" || lower == "com.oplus.uxdesign") {
+            return
+        }
+        if (latestForegroundPackage != pkg) {
+            transientIgnoreUntilMs = monotonicNowMs() + transientCooldownMs
+            pendingFen = null
+            pendingCount = 0
+        }
         val shouldDisarm: Boolean
         synchronized(safetyLock) {
             latestForegroundPackage = pkg
@@ -1198,6 +1238,12 @@ class AnalysisStateMachine(
             return
         }
 
+        if (monotonicNowMs() < transientIgnoreUntilMs) {
+            emitTelemetry()
+            sleepInterruptible(pollMs)
+            return
+        }
+
         val overlay = overlayController
         val maskCheckRequired = overlayVisible &&
             overlay != null &&
@@ -1249,7 +1295,10 @@ class AnalysisStateMachine(
                 sleepInterruptible(pollMs)
                 return
             }
-            cleanFrame.use { cf -> tracker.detect(cf, region) }
+            cleanFrame.use { cf ->
+                updateClockFromFrame(cf, region)
+                tracker.detect(cf, region)
+            }
         } else {
             val frame = captureCleanFrame(allowTempHide = false)
             if (frame == null) {
@@ -1259,6 +1308,7 @@ class AnalysisStateMachine(
             }
             frame.use { f ->
                 recordFpsTick()
+                updateClockFromFrame(f, region)
                 val shouldGate = gateIdleOnFrameChange &&
                     pendingCount == 0 &&
                     lastStableFen != null &&
@@ -1340,7 +1390,7 @@ class AnalysisStateMachine(
             }
         }
 
-        // Stability gate (consecutive identical FEN frames >= stabilityFrames)
+        // Stability gate (consecutive identical FEN frames >= effectiveStabilityFrames)
         if (fen == pendingFen) {
             pendingCount++
         } else {
@@ -1348,10 +1398,17 @@ class AnalysisStateMachine(
             pendingCount = 1
         }
 
-        if (pendingCount >= config.stabilityFrames) {
+        if (pendingCount >= effectiveStabilityFrames(tracker)) {
             pendingCount = 0
             pendingFen = null
             if (fen != lastStableFen) {
+                // Same-placement guard: never flip turn on an identical 64-square placement
+                val prevPlacement = lastStableFen?.substringBefore(' ')
+                if (prevPlacement != null && fen.substringBefore(' ') == prevPlacement) {
+                    emitTelemetry()
+                    sleepInterruptible(pollMs)
+                    return
+                }
                 appendLog("INFO", "Stable position change: $fen")
                 lastAutoclickedFen = null
                 emitTelemetry(force = true)
@@ -1455,7 +1512,12 @@ class AnalysisStateMachine(
                 }
             }
 
-            val delayTargetMs = (config.delaySeconds * 1000.0f).toLong().coerceAtLeast(0L)
+            val clockBudget = ClockTimeManager.computeBudget(config, effectiveClockSnapshot().myTimeMs)
+            val delayTargetMs = if (clockBudget.isTimeScramble) {
+                0L
+            } else {
+                (config.delaySeconds * 1000.0f).toLong().coerceAtLeast(0L)
+            }
             val delayOk = (monotonicNowMs() - delayStartMs) >= delayTargetMs
             if (analysisDone && delayOk) {
                 break
@@ -1512,7 +1574,7 @@ class AnalysisStateMachine(
         reportStatus("Analysis complete")
         emitTelemetry(force = true)
 
-        val shouldClick = (config.mode == AppMode.AUTOCLICK) || executeOnAnalysisReady
+        val shouldClick = autoclickArmed || (config.mode == AppMode.AUTOCLICK) || executeOnAnalysisReady
         executeOnAnalysisReady = false
 
         when {
@@ -1535,6 +1597,11 @@ class AnalysisStateMachine(
             }
             lastAutoclickedFen != null && fensMatch(baseFen, lastAutoclickedFen!!) -> {
                 appendLog("INFO", "Skipping duplicate autoclick for already-played position")
+                transitionTo(MachineState.IDLE)
+            }
+            !canExecuteAutoclickMove(baseFen, bestMove) -> {
+                appendLog("WARN", "Blocked autoclick: turn/piece/clock guard prevented premove ($bestMove)")
+                lastStableFen = baseFen
                 transitionTo(MachineState.IDLE)
             }
             else -> {
@@ -1621,19 +1688,33 @@ class AnalysisStateMachine(
                 if (changedTileTriggered || fallbackPeekTriggered) {
                     lastPeekAtMs = now
                     val cleanFrame = captureCleanFrame(allowTempHide = true)
-                    val newFen = cleanFrame?.use { cf -> effectiveTracker?.detect(cf, region) }
+                    val newFen = cleanFrame?.use { cf ->
+                        updateClockFromFrame(cf, region)
+                        effectiveTracker?.detect(cf, region)
+                    }
                     if (newFen != null && newFen != lastStableFen) {
-                        appendLog("INFO", "Board changed while overlay visible ($newFen) — dismissing overlay")
-                        pendingFen = newFen
-                        pendingCount = 1
                         clearOverlay()
-                        if (config.stabilityFrames <= 1) {
-                            pendingCount = 0
+                        transientIgnoreUntilMs = monotonicNowMs() + transientCooldownMs
+                        if (fenTurn(newFen) != ourColor) {
+                            appendLog("INFO", "Manual/own move detected while overlay visible ($newFen) — waiting for opponent")
+                            lastStableFen = newFen
+                            lastBaseFen = newFen
+                            lastAutoclickedFen = newFen
                             pendingFen = null
-                            lastAutoclickedFen = null
-                            transitionTo(MachineState.WAITING_OPPONENT)
-                        } else {
+                            pendingCount = 0
                             transitionTo(MachineState.IDLE)
+                        } else {
+                            appendLog("INFO", "Board changed while overlay visible ($newFen) — dismissing overlay")
+                            pendingFen = newFen
+                            pendingCount = 1
+                            if (effectiveStabilityFrames(effectiveTracker) <= 1) {
+                                pendingCount = 0
+                                pendingFen = null
+                                lastAutoclickedFen = null
+                                transitionTo(MachineState.WAITING_OPPONENT)
+                            } else {
+                                transitionTo(MachineState.IDLE)
+                            }
                         }
                         return
                     }
@@ -1661,6 +1742,12 @@ class AnalysisStateMachine(
         val region = _boardRegion.value
         val move = analysisMove
         if (dispatcher == null || region == null || !region.isValid || move == null || move.length < 4) {
+            transitionTo(MachineState.IDLE)
+            return
+        }
+        val activeFen = lastBaseFen ?: effectiveTracker?.lastFen
+        if (!canExecuteAutoclickMove(activeFen, move)) {
+            appendLog("WARN", "Blocked autoclick in CLICKING: turn/piece/clock guard prevented premove ($move)")
             transitionTo(MachineState.IDLE)
             return
         }
@@ -1770,6 +1857,8 @@ class AnalysisStateMachine(
                     sleepInterruptible(500L)
                 } else {
                     autoplayLocked = true
+                    autoclickArmed = false
+                    moveDispatcher?.setArmed(false)
                     pendingPromotionMove = null
                     reportStatus("AUTOPLAY PAUSED: move dispatch failed — check the board and resync")
                     transitionTo(MachineState.IDLE)
@@ -1904,6 +1993,8 @@ class AnalysisStateMachine(
         appendLog("ERROR", "Move verification failed after ${maxVerifyRetries + 1} attempts — autoplay paused")
         reportStatus("AUTOPLAY PAUSED: verification failed — check the board and resync")
         autoplayLocked = true
+        autoclickArmed = false
+        moveDispatcher?.setArmed(false)
         pendingPromotionMove = null
         promoSlotRetries = 0
         retryPromoSlotOnly = false
@@ -1986,7 +2077,7 @@ class AnalysisStateMachine(
         if (candidate != null && lastBaseFen != null && fensMatch(curFen, lastBaseFen!!)) {
             val board = ChessBoard.fromFenOrNull(curFen)
             val legalMove = board?.legalMoves()?.firstOrNull { it.toUci() == candidate }
-            if (board != null && legalMove != null) {
+            if (board != null && legalMove != null && canExecuteAutoclickMove(curFen, candidate)) {
                 board.push(legalMove)
                 expectedFen = board.fen()
                 analysisMove = candidate
@@ -2116,9 +2207,10 @@ class AnalysisStateMachine(
         reportStatus("Analysis started")
 
         val cfgSnapshot = config
+        val clockBudget = ClockTimeManager.computeBudget(cfgSnapshot, effectiveClockSnapshot().myTimeMs)
         val multipv = minOf(3, maxOf(cfgSnapshot.showTopMoves, cfgSnapshot.multipv)).coerceAtLeast(1)
-        val depth = cfgSnapshot.analysisDepth.takeIf { it > 0 }
-        val timeMs = cfgSnapshot.analysisTimeMs.takeIf { it > 0L }
+        val depth = clockBudget.depth.takeIf { it > 0 }
+        val timeMs = clockBudget.movetimeMs.takeIf { it > 0L }
         val skill = cfgSnapshot.skillLevel
 
         val job = scope.launch(ioDispatcher) {
@@ -2298,6 +2390,61 @@ class AnalysisStateMachine(
         }
     }
 
+    private fun effectiveClockSnapshot(): ClockSnapshot =
+        if (config.adaptiveClockEnabled) {
+            forcedClockSnapshotForTest ?: latestClockSnapshot
+        } else {
+            ClockSnapshot()
+        }
+
+    private fun updateClockFromFrame(frame: CapturedFrame, region: ScreenRect) {
+        if (!config.adaptiveClockEnabled) {
+            latestClockSnapshot = ClockSnapshot()
+            effectiveTracker?.setClockTurnHint(ClockTurnState.UNKNOWN)
+            return
+        }
+        forcedClockSnapshotForTest?.let { forced ->
+            latestClockSnapshot = forced
+            effectiveTracker?.setClockTurnHint(forced.turnState)
+            return
+        }
+        val detected = clockDetector.detect(
+            rgba = frame.buffer,
+            imgWidth = frame.width,
+            imgHeight = frame.height,
+            rowStride = frame.rowStride,
+            pixelStride = frame.pixelStride,
+            boardRect = region,
+            sourceIsBgr = frame.isBgr,
+            nowMs = monotonicNowMs(),
+        )
+        latestClockSnapshot = detected
+        effectiveTracker?.setClockTurnHint(detected.turnState)
+    }
+
+    private fun effectiveStabilityFrames(tracker: BoardTrackerPort?): Int {
+        val budget = ClockTimeManager.computeBudget(config, effectiveClockSnapshot().myTimeMs)
+        return if (budget.isTimeScramble && (tracker?.lastConfidence ?: 0f) >= 0.92f) {
+            1
+        } else {
+            config.stabilityFrames
+        }
+    }
+
+    private fun canExecuteAutoclickMove(baseFen: String?, uciMove: String?): Boolean {
+        if (baseFen == null || uciMove == null || uciMove.length < 4) return false
+        if (fenTurn(baseFen) != ourColor) return false
+        val clockSnap = effectiveClockSnapshot()
+        if (config.adaptiveClockEnabled && clockSnap.turnState == ClockTurnState.OPPONENT_CLOCK_ACTIVE) {
+            return false
+        }
+        val board = ChessBoard.fromFenOrNull(baseFen) ?: return false
+        val legalMove = board.legalMoves().firstOrNull { it.toUci() == uciMove } ?: return false
+        val fromPiece = board.pieceAt(legalMove.from) ?: return false
+        val expectedColor = if (ourColor == "b") Piece.BLACK else Piece.WHITE
+        return Piece.colorOf(fromPiece) == expectedColor
+    }
+
     private fun computePollIntervalMs(): Long =
         (1000.0f / config.fps.coerceAtLeast(0.5f)).toLong().coerceAtLeast(50L)
 
@@ -2355,6 +2502,7 @@ class AnalysisStateMachine(
             "?"
         }
 
+        val clockSnap = effectiveClockSnapshot()
         _telemetry.value = TelemetrySnapshot(
             state = currentState,
             statusMessage = statusMessage,
@@ -2377,6 +2525,10 @@ class AnalysisStateMachine(
             paused = paused,
             engineRunning = enginePort?.isRunning == true,
             thermalStatus = thermalGovernor?.thermalLevel?.value?.label ?: "NONE",
+            myClockMs = clockSnap.myTimeMs,
+            opponentClockMs = clockSnap.opponentTimeMs,
+            clockTurnState = clockSnap.turnState,
+            clockLabel = clockSnap.formatDashboardLabel(),
         )
     }
 

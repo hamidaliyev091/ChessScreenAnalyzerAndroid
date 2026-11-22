@@ -196,18 +196,30 @@ class FenifyAndTrackerTest {
             assertEquals(targetTurn, outFen.split(' ')[1])
         }
 
-        // Low-confidence jump (mean < 0.82) requires 2 consecutive matching reads
+        // High-confidence jump (>= 0.85) requires >= 3 consecutive matching reads; 1-frame hallucination is rejected
         val mid = "rnbqkbnr/p3pppp/8/1p6/2pPP3/8/1P3PPP/RNBQKBNR w - - 0 1"
         val end = "8/5pk1/6p1/8/3Q4/8/5PPP/6K1 w - - 0 1"
+        val jumpTracker = NeuralBoardTracker(
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            preferredTurn = "w",
+            reader = FenifyBoardReader(FakeBoardReaderBackend(listOf(mid, end, end, end), primaryProb = 0.99f)),
+        )
+        assertNotNull(jumpTracker.detect(rgba, 400, 400, 400 * 4, 4, crop))
+        assertNull("1st jump frame must be debounced", jumpTracker.detect(rgba, 400, 400, 400 * 4, 4, crop))
+        assertNull("2nd jump frame must still wait for 3rd confirmation", jumpTracker.detect(rgba, 400, 400, 400 * 4, 4, crop))
+        val adopted = jumpTracker.detect(rgba, 400, 400, 400 * 4, 4, crop)!!
+        assertEquals("8/5pk1/6p1/8/3Q4/8/5PPP/6K1", adopted.substringBefore(' '))
+
+        // Low-confidence jump (< 0.85) is rejected even after 3 frames
         val lowConfTracker = NeuralBoardTracker(
             orientation = BoardOrientation.WHITE_BOTTOM,
             preferredTurn = "w",
-            reader = FenifyBoardReader(FakeBoardReaderBackend(listOf(mid, end, end), primaryProb = 0.75f)),
+            reader = FenifyBoardReader(FakeBoardReaderBackend(listOf(mid, end, end, end), primaryProb = 0.75f)),
         )
         assertNotNull(lowConfTracker.detect(rgba, 400, 400, 400 * 4, 4, crop))
-        assertNull("First low-conf jump should wait for 2nd confirmation", lowConfTracker.detect(rgba, 400, 400, 400 * 4, 4, crop))
-        val adopted = lowConfTracker.detect(rgba, 400, 400, 400 * 4, 4, crop)!!
-        assertEquals("8/5pk1/6p1/8/3Q4/8/5PPP/6K1", adopted.substringBefore(' '))
+        assertNull(lowConfTracker.detect(rgba, 400, 400, 400 * 4, 4, crop))
+        assertNull(lowConfTracker.detect(rgba, 400, 400, 400 * 4, 4, crop))
+        assertNull(lowConfTracker.detect(rgba, 400, 400, 400 * 4, 4, crop))
     }
 
     @Test

@@ -78,3 +78,10 @@ enum class FlagSecureMode {
     BLACKED_OUT,
     SELF_CAPTURED,
 }
+
+@Serializable
+enum class ClockTurnState {
+    MY_CLOCK_ACTIVE,
+    OPPONENT_CLOCK_ACTIVE,
+    UNKNOWN,
+}
