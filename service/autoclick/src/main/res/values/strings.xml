@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chess_accessibility_service_label">Chess Screen Analyzer Autoclick</string>
+    <string name="chess_accessibility_service_summary">Optional touch-gesture dispatch inside calibrated chessboard bounds</string>
+    <string name="chess_accessibility_service_description">Dispatches move gestures inside the calibrated chessboard region only when explicitly armed, and detects foreground app switches to disarm automatically. Does not read window contents or UI trees.</string>
+</resources>

@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Emerald scan target corners -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M24,36 L24,24 L36,24"
+        android:strokeWidth="3.2"
+        android:strokeColor="#10B981"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M72,24 L84,24 L84,36"
+        android:strokeWidth="3.2"
+        android:strokeColor="#10B981"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M84,72 L84,84 L72,84"
+        android:strokeWidth="3.2"
+        android:strokeColor="#10B981"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M36,84 L24,84 L24,72"
+        android:strokeWidth="3.2"
+        android:strokeColor="#10B981"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Staunton-inspired geometric Knight silhouette -->
+    <path
+        android:fillColor="#EEF2F6"
+        android:pathData="M41,76 L69,76 L69,71 L41,71 Z M44,70 C44,57 54,53 56,43 C51,45 44,49 39,46 C36,44 37,39 40,36 L47,30 L48,25 L54,28 C64,29 70,39 69,56 L66,70 Z"
+        android:strokeWidth="1.8"
+        android:strokeColor="#181D27"
+        android:strokeLineJoin="round" />
+    <!-- Engine analysis vector arrow -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M30,72 L53,49"
+        android:strokeWidth="4.0"
+        android:strokeColor="#10B981"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M58,44 L45,47 L55,57 Z" />
+</vector>

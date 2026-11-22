@@ -27,14 +27,15 @@ kotlin {
 }
 
 dependencies {
-    implementation(project(":core:model"))
-    implementation(project(":core:chess"))
-    implementation(project(":core:vision"))
-    implementation(project(":core:engine"))
+    api(project(":core:model"))
+    api(project(":core:chess"))
+    api(project(":core:vision"))
+    api(project(":core:engine"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.kotlinx.serialization.json)
 
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)

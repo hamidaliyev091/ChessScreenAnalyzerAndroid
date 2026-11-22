@@ -1,0 +1,200 @@
+package com.chessscreenanalyzer.android.service.overlay
+
+import android.app.Application
+import android.content.Context
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.RectF
+import android.os.Build
+import android.os.Looper
+import android.view.WindowManager
+import androidx.test.core.app.ApplicationProvider
+import com.chessscreenanalyzer.android.core.model.AnalysisLine
+import com.chessscreenanalyzer.android.core.model.AnalysisResult
+import com.chessscreenanalyzer.android.core.model.BoardOrientation
+import com.chessscreenanalyzer.android.core.model.FlagSecureMode
+import com.chessscreenanalyzer.android.core.model.MachineState
+import com.chessscreenanalyzer.android.core.model.ScreenRect
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w400dp-h800dp-xxhdpi")
+class OverlayCoordinatorAndHudTest {
+
+    private val context: Application = ApplicationProvider.getApplicationContext()
+
+    @Test
+    fun `OverlayWindowManager builds universal non-touchable TYPE_APPLICATION_OVERLAY params`() {
+        val bounds = OverlayWindowManager.physicalDisplayBounds(context)
+        assertTrue(bounds.width > 0 && bounds.height > 0)
+
+        val lp = OverlayWindowManager.createBoardOverlayParams(bounds, flagSecure = true)
+        assertEquals(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, lp.type)
+        assertEquals(PixelFormat.TRANSLUCENT, lp.format)
+        assertTrue((lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0)
+        assertTrue((lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0)
+        assertTrue((lp.flags and WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN) != 0)
+        assertTrue((lp.flags and WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS) != 0)
+        assertTrue((lp.flags and WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED) != 0)
+        assertTrue((lp.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0)
+        assertEquals(
+            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS,
+            lp.layoutInDisplayCutoutMode,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            assertEquals(0, lp.fitInsetsTypes)
+        }
+    }
+
+    @Test
+    fun `FloatingHudPillView expands, triggers callbacks, caps exclusion rects, and avoids boardRegion`() {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val display = ScreenRect(0, 0, 1080, 2400)
+        val board = ScreenRect(40, 600, 1000, 1000)
+
+        var pausedClicked = false
+        var detectClicked = false
+        var armClicked = false
+        var sideClicked = false
+        var stopClicked = false
+
+        val lp = OverlayWindowManager.createHudPillParams(200, 900, flagSecure = false)
+        val hud = FloatingHudPillView(
+            context = context,
+            windowManager = wm,
+            displayBounds = display,
+            layoutParams = lp,
+            callbacks = HudActionCallbacks(
+                onTogglePause = { pausedClicked = true },
+                onAutoDetect = { detectClicked = true },
+                onToggleArm = { armClicked = true },
+                onCycleOrientation = { sideClicked = true },
+                onEmergencyStop = { stopClicked = true },
+            ),
+        )
+
+        assertFalse(hud.isExpanded)
+        hud.setExpanded(true)
+        assertTrue(hud.isExpanded)
+
+        hud.performStartPauseClick()
+        hud.performAutoDetectClick()
+        hud.performArmClick()
+        hud.performSideClick()
+        hud.performStopClick()
+        assertTrue(pausedClicked && detectClicked && armClicked && sideClicked && stopClicked)
+
+        // Verify repositionOutsideBoard geometry keeps pill cleanly outside locked boardRegion
+        val moved = FloatingHudPillView.computeNonOverlappingPosition(
+            currentX = 200,
+            currentY = 900,
+            pillWidth = 420,
+            pillHeight = 90,
+            boardRegion = board,
+            displayBounds = display,
+            marginPx = 12,
+        )
+        val pillRect = Rect(moved.first, moved.second, moved.first + 420, moved.second + 90)
+        val boardRect = Rect(board.left, board.top, board.right, board.bottom)
+        assertFalse("HUD must not overlap locked board", Rect.intersects(pillRect, boardRect))
+
+        // Verify gesture exclusion clamping stays safely under 200 dp
+        val maxExclPx = OverlayWindowManager.dpToPx(context, 199f)
+        val rects = OverlayWindowManager.clampGestureExclusionRect(
+            viewWidth = 900,
+            viewHeight = 800,
+            maxEdgePx = OverlayWindowManager.dpToPx(context, FloatingHudPillView.MAX_GESTURE_EXCLUSION_DP),
+        )
+        assertEquals(1, rects.size)
+        assertTrue(rects[0].height() <= maxExclPx)
+        assertTrue(rects[0].width() <= maxExclPx)
+    }
+
+    @Test
+    fun `RegionSelectorOverlayView maps physical rect subtracting origin offset and handles confirm or cancel`() {
+        val display = ScreenRect(0, 0, 1080, 2400)
+        val mapped = RegionSelectorOverlayView.toPhysicalRect(
+            localRect = RectF(100f, 300f, 900f, 1100f),
+            originDx = 0,
+            originDy = 40,
+            displayBounds = display,
+        )
+        assertEquals(ScreenRect(100, 340, 800, 800), mapped)
+
+        var selected: ScreenRect? = ScreenRect(0, 0, 1, 1)
+        val selector = RegionSelectorOverlayView(
+            context = context,
+            displayBounds = display,
+            onResult = { selected = it },
+        )
+        selector.setSelectionForTest(ScreenRect(120, 420, 760, 760))
+        selector.confirmLock()
+        assertEquals(ScreenRect(120, 420, 760, 760), selected)
+
+        var cancelledResult: ScreenRect? = ScreenRect(0, 0, 10, 10)
+        val cancelSelector = RegionSelectorOverlayView(
+            context = context,
+            displayBounds = display,
+            onResult = { cancelledResult = it },
+        )
+        cancelSelector.cancelSelection()
+        assertNull(cancelledResult)
+    }
+
+    @Test
+    fun `OverlayCoordinator updates render state, occlusion strokes, and skips hide when PASS_THROUGH`() = runBlocking {
+        val coordinator = OverlayCoordinator(
+            context = context,
+            canDrawOverlaysProvider = { true },
+        )
+        val region = ScreenRect(80, 400, 800, 800)
+        val analysis = AnalysisResult(
+            fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+            lines = listOf(
+                AnalysisLine(multipv = 1, move = "c7c5", scoreWhiteCp = 32),
+                AnalysisLine(multipv = 2, move = "e7e5", scoreWhiteCp = 45),
+            ),
+            threatMove = "g1f3",
+        )
+
+        coordinator.showBestMove("c7", "c5", region, analysis, BoardOrientation.WHITE_BOTTOM)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        val state = coordinator.getCurrentRenderState()
+        assertEquals("c7", state.fromSq)
+        assertEquals("c5", state.toSq)
+        assertEquals("+0.32", state.evalText)
+        assertNotNull(state.sentinelPoint)
+
+        val strokes = coordinator.currentOcclusionStrokes(region)
+        assertTrue(strokes.size >= 2)
+
+        coordinator.setFlagSecureModeForTest(FlagSecureMode.PASS_THROUGH)
+        // Should return immediately with zero hide when PASS_THROUGH is verified
+        coordinator.setOverlayTemporarilyHidden(true, waitSentinelCheck = true)
+
+        coordinator.updateHudState(
+            state = MachineState.SHOWING_OVERLAY,
+            evalText = "+0.32",
+            paused = false,
+            armed = false,
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            boardRegion = region,
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        coordinator.clearOverlay()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertNull(coordinator.getCurrentRenderState().fromSq)
+        coordinator.destroy()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+}

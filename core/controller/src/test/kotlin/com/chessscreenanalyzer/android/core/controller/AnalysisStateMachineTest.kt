@@ -1,0 +1,1155 @@
+package com.chessscreenanalyzer.android.core.controller
+
+import com.chessscreenanalyzer.android.core.chess.ChessBoard
+import com.chessscreenanalyzer.android.core.chess.FenValidator
+import com.chessscreenanalyzer.android.core.model.AnalysisLine
+import com.chessscreenanalyzer.android.core.model.AnalysisResult
+import com.chessscreenanalyzer.android.core.model.AppMode
+import com.chessscreenanalyzer.android.core.model.BoardOrientation
+import com.chessscreenanalyzer.android.core.model.ChessConfig
+import com.chessscreenanalyzer.android.core.model.FlagSecureMode
+import com.chessscreenanalyzer.android.core.model.GestureStyle
+import com.chessscreenanalyzer.android.core.model.MachineState
+import com.chessscreenanalyzer.android.core.model.PromotionProfile
+import com.chessscreenanalyzer.android.core.model.ScreenRect
+import com.chessscreenanalyzer.android.core.vision.BoardReaderBackend
+import com.chessscreenanalyzer.android.core.vision.FenifyBoardReader
+import com.chessscreenanalyzer.android.core.vision.FrameChangeDetector
+import com.chessscreenanalyzer.android.core.vision.NeuralBoardTracker
+import com.chessscreenanalyzer.android.core.vision.OcclusionStroke
+import com.chessscreenanalyzer.android.core.vision.YoloBoardLocator
+import com.chessscreenanalyzer.android.core.vision.YoloLocatorBackend
+import com.chessscreenanalyzer.android.core.vision.YoloRawOutput
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.FloatBuffer
+import java.util.concurrent.atomic.AtomicInteger
+
+class AnalysisStateMachineTest {
+
+    companion object {
+        private const val START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+        private const val AFTER_E4_FEN = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+        private const val MIDGAME_WHITE_FEN = "rnbqkbnr/p3pppp/8/1p6/2pPP3/8/1P3PPP/RNBQKBNR w KQkq - 0 6"
+        private const val PROMO_PRE_FEN = "8/4K3/8/1B6/6b1/4k3/6p1/8 b - - 3 36"
+        private const val PROMO_Q_FEN = "8/4K3/8/1B6/6b1/4k3/8/6q1 w - - 0 37"
+        private const val PROMO_N_FEN = "8/4K3/8/1B6/6b1/4k3/8/6n1 w - - 0 37"
+        private const val PROMO_Q_PREMOVE_FEN = "8/4K3/8/1B6/6b1/8/3k4/6q1 b - - 1 37"
+        private const val MATE_FEN = "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1"
+        private val TEST_REGION = ScreenRect(100, 100, 400, 400)
+        private val DISPLAY_BOUNDS = ScreenRect(0, 0, 1080, 2400)
+    }
+
+    // ---- Test Fakes ----
+
+    private class FakeFrameSource(
+        private val frames: ArrayDeque<CapturedFrame?> = ArrayDeque(),
+        private val persistentFallback: CapturedFrame? = null,
+    ) : ScreenFrameSource {
+        override val captureBounds = MutableStateFlow<ScreenRect?>(DISPLAY_BOUNDS)
+        override val singleAppDetected = MutableStateFlow(false)
+        override val captureActive = MutableStateFlow(true)
+        var acquireNextCalls = 0
+
+        fun pushFrame(frame: CapturedFrame?) {
+            frames.addLast(frame)
+        }
+
+        override suspend fun acquireLatestFrame(): CapturedFrame? =
+            if (frames.isNotEmpty()) frames.removeFirst() else persistentFallback?.let { cloneFrame(it) }
+
+        override suspend fun acquireNextNonNullFrame(timeoutMs: Long): CapturedFrame? {
+            acquireNextCalls++
+            return acquireLatestFrame()
+        }
+
+        private fun cloneFrame(f: CapturedFrame): CapturedFrame = CapturedFrame(
+            buffer = f.buffer.duplicate().apply { rewind() },
+            width = f.width,
+            height = f.height,
+            rowStride = f.rowStride,
+            pixelStride = f.pixelStride,
+            timestampNs = f.timestampNs,
+            isBgr = f.isBgr,
+        )
+    }
+
+    private class FakeOverlayController(
+        initialFlagSecure: FlagSecureMode = FlagSecureMode.BLACKED_OUT,
+    ) : OverlayController {
+        override val flagSecureMode = MutableStateFlow(initialFlagSecure)
+        val shownMoves = ArrayList<Triple<String, String, BoardOrientation>>()
+        val warnings = ArrayList<String?>()
+        val tempHideCalls = ArrayList<Boolean>()
+        val visibleCalls = ArrayList<Boolean>()
+        val flashedRegions = ArrayList<ScreenRect>()
+        var clearCalls = 0
+        var currentOrientation: BoardOrientation = BoardOrientation.WHITE_BOTTOM
+        var customOcclusionStrokes: List<OcclusionStroke> = emptyList()
+
+        override fun showBestMove(
+            fromSq: String,
+            toSq: String,
+            region: ScreenRect,
+            result: AnalysisResult?,
+            orientation: BoardOrientation,
+        ) {
+            shownMoves.add(Triple(fromSq, toSq, orientation))
+        }
+
+        override fun setOrientation(orientation: BoardOrientation) {
+            this.currentOrientation = orientation
+        }
+
+        override fun setWarning(message: String?, region: ScreenRect?) {
+            warnings.add(message)
+        }
+
+        override fun flashBoardLocked(region: ScreenRect, durationMs: Long) {
+            flashedRegions.add(region)
+        }
+
+        override fun clearOverlay() {
+            clearCalls++
+        }
+
+        override fun setOverlayVisible(visible: Boolean) {
+            visibleCalls.add(visible)
+        }
+
+        override suspend fun setOverlayTemporarilyHidden(hidden: Boolean, waitSentinelCheck: Boolean) {
+            tempHideCalls.add(hidden)
+        }
+
+        override fun currentOcclusionStrokes(region: ScreenRect): List<OcclusionStroke> =
+            customOcclusionStrokes
+
+        override fun updateDisplayConfig(config: ChessConfig) = Unit
+    }
+
+    private class FakeMoveDispatcher(
+        initialArmed: Boolean = false,
+    ) : MoveDispatcher {
+        override val armed = MutableStateFlow(initialArmed)
+        override val inferredAppProfile = MutableStateFlow<PromotionProfile?>(null)
+        val executedMoves = ArrayList<Triple<String, String, GestureStyle>>()
+        val slotClicks = ArrayList<Pair<String, Char>>()
+        var nextExecuteResult = MoveDispatchResult(MoveDispatchStatus.LANDED_OR_CLICKED, didClickMove = true)
+        var nextSlotClickResult = true
+        var emergencyAbortCalls = 0
+
+        override suspend fun executeMove(
+            fromSq: String,
+            toSq: String,
+            promotion: Char?,
+            frameSource: ScreenFrameSource?,
+            reader: FenifyBoardReader?,
+            preBoardFen: String?,
+            region: ScreenRect,
+            orientation: BoardOrientation,
+            config: ChessConfig,
+            profileOverride: PromotionProfile?,
+        ): MoveDispatchResult {
+            executedMoves.add(Triple(fromSq + toSq + (promotion ?: ""), preBoardFen.orEmpty(), config.gestureStyle))
+            return nextExecuteResult
+        }
+
+        override suspend fun clickPromotionSlot(
+            toSq: String,
+            promotion: Char,
+            frameSource: ScreenFrameSource?,
+            reader: FenifyBoardReader?,
+            preBoardFen: String?,
+            region: ScreenRect,
+            orientation: BoardOrientation,
+            config: ChessConfig,
+            profileOverride: PromotionProfile?,
+        ): Boolean {
+            slotClicks.add(toSq to promotion)
+            return nextSlotClickResult
+        }
+
+        override fun setArmed(armed: Boolean) {
+            this.armed.value = armed
+        }
+
+        override fun emergencyAbort() {
+            emergencyAbortCalls++
+            armed.value = false
+        }
+    }
+
+    private class FakeEnginePort(
+        var bestMove: String? = "e2e4",
+        var scoreCp: Int = 35,
+        var gate: CompletableDeferred<Unit>? = null,
+    ) : AnalysisEnginePort {
+        override var isRunning: Boolean = true
+        override var isCrashed: Boolean = false
+        override var engineName: String = "FakeStockfish"
+        var analyseCalls = 0
+        var restartCalls = 0
+        var cancelCalls = 0
+
+        override suspend fun start() {
+            isRunning = true
+        }
+
+        override suspend fun stop() {
+            isRunning = false
+        }
+
+        override suspend fun restart(): Boolean {
+            restartCalls++
+            isCrashed = false
+            isRunning = true
+            return true
+        }
+
+        override suspend fun applyOptions(config: ChessConfig) = Unit
+
+        override suspend fun analysePosition(
+            fen: String,
+            depth: Int?,
+            timeLimitMs: Long?,
+            multipv: Int?,
+            skillLevel: Int?,
+        ): AnalysisResult? {
+            analyseCalls++
+            gate?.await()
+            val mv = bestMove ?: return AnalysisResult(fen = fen, lines = emptyList(), elapsedMs = 15L)
+            return AnalysisResult(
+                fen = fen,
+                lines = listOf(
+                    AnalysisLine(
+                        multipv = 1,
+                        move = mv,
+                        pv = listOf(mv),
+                        scoreCp = scoreCp,
+                        scoreWhiteCp = scoreCp,
+                        depth = 14,
+                    ),
+                ),
+                elapsedMs = 15L,
+            )
+        }
+
+        override fun cancelActiveAnalysis() {
+            cancelCalls++
+        }
+    }
+
+    private class ScriptedTracker(
+        private val fens: ArrayDeque<String?> = ArrayDeque(),
+        private val movePlayedResults: ArrayDeque<Boolean> = ArrayDeque(),
+        override var resolvedOrientation: BoardOrientation = BoardOrientation.WHITE_BOTTOM,
+    ) : BoardTrackerPort {
+        override var calibrated: Boolean = false
+        override var lastFen: String? = null
+        override var lastConfidence: Float = 0.95f
+        override var lastSquareConfidences: List<Float> = List(64) { 0.95f }
+        override var lastLatencyMs: Float = 4.2f
+        override val providerShort: String = "XNNPACK"
+        override val backendLabel: String = "ONNX · XNNPACK"
+        val expectedPromotions = ArrayList<Char?>()
+        var resetCalls = 0
+
+        fun enqueueFen(vararg values: String?) {
+            values.forEach { fens.addLast(it) }
+        }
+
+        fun enqueueMovePlayed(vararg values: Boolean) {
+            values.forEach { movePlayedResults.addLast(it) }
+        }
+
+        override fun setOrientation(orientation: BoardOrientation) {
+            if (orientation != BoardOrientation.AUTO) {
+                resolvedOrientation = orientation
+            }
+        }
+
+        override fun setPreferredTurn(turn: String) = Unit
+
+        override fun setExpectedPromotion(piece: Char?) {
+            expectedPromotions.add(piece)
+        }
+
+        override fun resetCalibration() {
+            resetCalls++
+            calibrated = false
+            lastFen = null
+        }
+
+        override fun currentBoard(): ChessBoard? = lastFen?.let { ChessBoard.fromFenOrNull(it) }
+
+        override fun inferOrientation(frame: CapturedFrame, region: ScreenRect): BoardOrientation =
+            resolvedOrientation
+
+        override fun detect(frame: CapturedFrame, region: ScreenRect): String? {
+            val next = if (fens.isNotEmpty()) fens.removeFirst() else lastFen
+            if (next != null) {
+                calibrated = true
+                lastFen = next
+            }
+            return next
+        }
+
+        override fun isMovePlayed(frame: CapturedFrame, region: ScreenRect, fromSq: String, toSq: String): Boolean =
+            if (movePlayedResults.isNotEmpty()) movePlayedResults.removeFirst() else false
+    }
+
+    private fun solidRgbaFrame(
+        width: Int = 600,
+        height: Int = 600,
+        fillByte: Byte = 0,
+        timestampNs: Long = 1_000L,
+    ): CapturedFrame {
+        val buf = ByteBuffer.allocateDirect(width * height * 4)
+        if (fillByte != 0.toByte()) {
+            val arr = ByteArray(width * height * 4) { fillByte }
+            buf.put(arr)
+            buf.rewind()
+        }
+        return CapturedFrame(
+            buffer = buf,
+            width = width,
+            height = height,
+            rowStride = width * 4,
+            pixelStride = 4,
+            timestampNs = timestampNs,
+        )
+    }
+
+    private fun squarePatchFrame(
+        region: ScreenRect,
+        orientation: BoardOrientation,
+        brightSquares: Set<String>,
+        baseByte: Byte = 20,
+        brightByte: Byte = 200.toByte(),
+        width: Int = 600,
+        height: Int = 600,
+    ): CapturedFrame {
+        val rowStride = width * 4
+        val arr = ByteArray(rowStride * height) { baseByte }
+        for (sq in brightSquares) {
+            val bounds = region.squareBounds(sq, orientation)
+            for (y in bounds.top until bounds.bottom.coerceAtMost(height)) {
+                for (x in bounds.left until bounds.right.coerceAtMost(width)) {
+                    val off = y * rowStride + x * 4
+                    arr[off] = brightByte
+                    arr[off + 1] = brightByte
+                    arr[off + 2] = brightByte
+                    arr[off + 3] = 255.toByte()
+                }
+            }
+        }
+        val buf = ByteBuffer.allocateDirect(arr.size).apply {
+            put(arr)
+            rewind()
+        }
+        return CapturedFrame(buf, width, height, rowStride, 4, 2_000L)
+    }
+
+    private class FakeReaderBackend(
+        private val outputs: ArrayDeque<Pair<String, Float>>,
+    ) : BoardReaderBackend {
+        override val providerName: String = "CPU"
+        override fun isReady(): Boolean = true
+        override fun run(inputTensor: FloatBuffer): FloatArray {
+            val (fen, conf) = outputs.firstOrNull()?.also {
+                if (outputs.size > 1) outputs.removeFirst()
+            } ?: (START_FEN to 0.99f)
+            return probsForFen(fen, conf)
+        }
+
+        private fun probsForFen(fen: String, conf: Float): FloatArray {
+            val pieces = FenValidator.parseFenPlacement(fen) ?: List(64) { null }
+            val out = FloatArray(64 * 13)
+            val rest = (1.0f - conf) / 12.0f
+            for (r in 0 until 8) {
+                for (c in 0 until 8) {
+                    val fenIdx = r * 8 + c
+                    val modelSq = (7 - r) * 8 + c
+                    val clsIdx = FenifyBoardReader.READER_CLASSES.indexOf(pieces[fenIdx]).coerceAtLeast(0)
+                    for (k in 0 until 13) {
+                        out[modelSq * 13 + k] = if (k == clsIdx) conf else rest
+                    }
+                }
+            }
+            return out
+        }
+    }
+
+    // ---- Tests ----
+
+    @Test
+    fun `calibrate attaches mid-game immediately and propagates auto orientation`() = runTest {
+        val overlay = FakeOverlayController()
+        val tracker = ScriptedTracker(
+            resolvedOrientation = BoardOrientation.BLACK_BOTTOM,
+        ).apply {
+            enqueueFen("rnbqkbnr/p3pppp/8/1p6/2pPP3/8/1P3PPP/RNBQKBNR b KQkq - 0 6")
+        }
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame())
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            overlayController = overlay,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(orientation = BoardOrientation.AUTO, delaySeconds = 0f),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        assertEquals(MachineState.CALIBRATE, sm.state.value)
+
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE (black_bottom => ourColor=b)
+        assertEquals(MachineState.DETECTED_MOVE, sm.state.value)
+        assertEquals(BoardOrientation.BLACK_BOTTOM, sm.telemetry.value.resolvedOrientation)
+        assertEquals(BoardOrientation.BLACK_BOTTOM, overlay.currentOrientation)
+    }
+
+    @Test
+    fun `idle stability gate and confidence threshold debounce transitions`() = runTest {
+        val overlay = FakeOverlayController()
+        val tracker = ScriptedTracker().apply {
+            enqueueFen(START_FEN) // calibrate
+        }
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame())
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            overlayController = overlay,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                stabilityFrames = 3,
+                confidenceThreshold = 0.6f,
+                fps = 15f,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE (white's turn, START_FEN)
+        // Put machine into IDLE waiting for opponent move AFTER_E4_FEN
+        tracker.enqueueFen(AFTER_E4_FEN, AFTER_E4_FEN, AFTER_E4_FEN, AFTER_E4_FEN)
+        tracker.lastConfidence = 0.30f
+
+        sm.setPaused(false)
+        // Force back via stepping to IDLE? Simpler: test with BLACK_BOTTOM calibrated to IDLE directly
+        val tracker2 = ScriptedTracker(resolvedOrientation = BoardOrientation.BLACK_BOTTOM).apply {
+            enqueueFen(START_FEN, AFTER_E4_FEN, AFTER_E4_FEN, AFTER_E4_FEN, AFTER_E4_FEN)
+            lastConfidence = 0.30f
+        }
+        val sm2 = AnalysisStateMachine(
+            frameSource = frameSrc,
+            overlayController = overlay,
+            trackerPort = tracker2,
+            initialConfig = ChessConfig(
+                orientation = BoardOrientation.BLACK_BOTTOM,
+                stabilityFrames = 3,
+                confidenceThreshold = 0.6f,
+                fps = 15f,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+        )
+        sm2.stepOnce() // INIT -> CALIBRATE
+        sm2.stepOnce() // CALIBRATE -> IDLE (START_FEN is w, we are b)
+        assertEquals(MachineState.IDLE, sm2.state.value)
+
+        // Low confidence frame blocks and warns
+        sm2.stepOnce()
+        assertEquals(MachineState.IDLE, sm2.state.value)
+        assertEquals(1, overlay.warnings.size)
+        assertNotNull(overlay.warnings.first())
+
+        // High confidence: 3 consecutive frames required
+        tracker2.lastConfidence = 0.90f
+        sm2.stepOnce() // count = 1
+        assertEquals(MachineState.IDLE, sm2.state.value)
+        assertNull(overlay.warnings.last()) // warning cleared
+        sm2.stepOnce() // count = 2
+        assertEquals(MachineState.IDLE, sm2.state.value)
+        sm2.stepOnce() // count = 3 -> WAITING_OPPONENT
+        assertEquals(MachineState.WAITING_OPPONENT, sm2.state.value)
+        sm2.stepOnce() // WAITING_OPPONENT -> DETECTED_MOVE (AFTER_E4_FEN is black's turn)
+        assertEquals(MachineState.DETECTED_MOVE, sm2.state.value)
+    }
+
+    @Test
+    fun `mid-turn arming Case A executes ready move immediately`() = runTest {
+        val dispatcher = FakeMoveDispatcher(initialArmed = false)
+        val overlay = FakeOverlayController()
+        val tracker = ScriptedTracker().apply {
+            enqueueFen(START_FEN, START_FEN, START_FEN)
+        }
+        val engine = FakeEnginePort(bestMove = "e2e4")
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame())
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            overlayController = overlay,
+            moveDispatcher = dispatcher,
+            trackerPort = tracker,
+            enginePort = engine,
+            initialConfig = ChessConfig(
+                mode = AppMode.OVERLAY,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                delaySeconds = 0f,
+                requireArm = true,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING (starts FakeEngine)
+        assertEquals(MachineState.ANALYZING, sm.state.value)
+
+        // Wait briefly for FakeEngine coroutine to finish
+        for (i in 0 until 20) {
+            if (sm.state.value != MachineState.ANALYZING) break
+            sm.stepOnce()
+            kotlinx.coroutines.delay(5)
+        }
+        assertEquals(MachineState.SHOWING_OVERLAY, sm.state.value)
+
+        // Mid-turn arm Case A: switch to AUTOCLICK + arm while SHOWING_OVERLAY
+        sm.setMode(AppMode.AUTOCLICK)
+        sm.armAutoclick()
+        sm.processPendingCommands()
+
+        assertEquals(MachineState.CLICKING, sm.state.value)
+        assertTrue(dispatcher.armed.value)
+    }
+
+    @Test
+    fun `mid-turn arming Case B executes after in-flight analysis completes`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val dispatcher = FakeMoveDispatcher(initialArmed = false)
+        val tracker = ScriptedTracker().apply {
+            enqueueFen(START_FEN, START_FEN, START_FEN)
+        }
+        val engine = FakeEnginePort(bestMove = "d2d4", gate = gate)
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame())
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            moveDispatcher = dispatcher,
+            trackerPort = tracker,
+            enginePort = engine,
+            initialConfig = ChessConfig(
+                mode = AppMode.OVERLAY,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                delaySeconds = 0f,
+                requireArm = true,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING (blocked on gate)
+        assertEquals(MachineState.ANALYZING, sm.state.value)
+
+        // Arm mid-flight
+        sm.setMode(AppMode.AUTOCLICK)
+        sm.armAutoclick()
+        sm.processPendingCommands()
+        assertEquals(MachineState.ANALYZING, sm.state.value)
+
+        // Complete engine analysis -> must jump to CLICKING
+        gate.complete(Unit)
+        for (i in 0 until 30) {
+            if (sm.state.value == MachineState.CLICKING) break
+            sm.stepOnce()
+            kotlinx.coroutines.delay(10)
+        }
+        assertEquals(MachineState.CLICKING, sm.state.value)
+    }
+
+    @Test
+    fun `mid-turn arming Case C triggers immediate analysis and execution from IDLE`() = runTest {
+        val dispatcher = FakeMoveDispatcher(initialArmed = false)
+        val tracker = ScriptedTracker().apply {
+            // Calibrate onto opponent turn, then opponent plays -> white turn but before analysis
+            enqueueFen(AFTER_E4_FEN)
+        }
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame())
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            moveDispatcher = dispatcher,
+            trackerPort = tracker,
+            enginePort = FakeEnginePort(bestMove = "g1f3"),
+            initialConfig = ChessConfig(
+                mode = AppMode.AUTOCLICK,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                delaySeconds = 0f,
+                requireArm = true,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> IDLE (black to move)
+        assertEquals(MachineState.IDLE, sm.state.value)
+
+        // Arm on opponent's turn -> stays IDLE
+        sm.armAutoclick()
+        sm.processPendingCommands()
+        assertEquals(MachineState.IDLE, sm.state.value)
+
+        // Disarm, simulate board is already white's turn, re-arm -> Case C -> DETECTED_MOVE
+        sm.disarmAutoclick()
+        sm.processPendingCommands()
+        tracker.enqueueFen(START_FEN)
+        tracker.detect(solidRgbaFrame(), TEST_REGION) // update tracker.lastFen to START_FEN (white turn)
+
+        sm.armAutoclick()
+        sm.processPendingCommands()
+        assertEquals(MachineState.DETECTED_MOVE, sm.state.value)
+    }
+
+    @Test
+    fun `premove during analyzing cancels analysis and returns to IDLE`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val engine = FakeEnginePort(bestMove = "e2e4", gate = gate)
+        val tracker = ScriptedTracker().apply {
+            enqueueFen(START_FEN)
+        }
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame())
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            trackerPort = tracker,
+            enginePort = engine,
+            initialConfig = ChessConfig(
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                delaySeconds = 0f,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        assertEquals(MachineState.ANALYZING, sm.state.value)
+
+        // On 5th poll inside ANALYZING, board changed to AFTER_E4_FEN
+        tracker.enqueueFen(AFTER_E4_FEN)
+        // Finish gate after cancellation check or keep pending while ANALYZING polls
+        sm.stepOnce()
+        gate.complete(Unit)
+
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertTrue(engine.cancelCalls >= 1)
+    }
+
+    @Test
+    fun `verification retry switches tap-tap to drag fallback then locks and resync unlocks`() = runTest {
+        val dispatcher = FakeMoveDispatcher(initialArmed = true)
+        val tracker = ScriptedTracker().apply {
+            // Calibrate START_FEN, verify fails twice with START_FEN, retry still START_FEN
+            enqueueFen(START_FEN)
+        }
+        val engine = FakeEnginePort(bestMove = "e2e4")
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame())
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            moveDispatcher = dispatcher,
+            trackerPort = tracker,
+            enginePort = engine,
+            initialConfig = ChessConfig(
+                mode = AppMode.AUTOCLICK,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                delaySeconds = 0f,
+                requireArm = false,
+                gestureStyle = GestureStyle.TAP_TAP,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+            verifyTimeoutMs = 30L,
+            verifyPollIntervalMs = 5L,
+            maxVerifyRetries = 1,
+            monotonicNowMs = { testScheduler.currentTime },
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        for (i in 0 until 20) {
+            if (sm.state.value == MachineState.CLICKING) break
+            sm.stepOnce()
+            kotlinx.coroutines.delay(5)
+        }
+        assertEquals(MachineState.CLICKING, sm.state.value)
+
+        // First click uses TAP_TAP -> VERIFYING -> fails -> retry #1
+        sm.stepOnce() // CLICKING -> VERIFYING
+        assertEquals(GestureStyle.TAP_TAP, dispatcher.executedMoves.last().third)
+        assertEquals(MachineState.VERIFYING, sm.state.value)
+        assertNull(sm.lastAutoclickedFenForTest()) // Never committed before verify!
+
+        sm.stepOnce() // VERIFYING fails -> CLICKING retry #1
+        assertEquals(MachineState.CLICKING, sm.state.value)
+
+        // Retry #1 must fall back to DRAG
+        sm.stepOnce() // CLICKING -> VERIFYING
+        assertEquals(GestureStyle.DRAG, dispatcher.executedMoves.last().third)
+        assertEquals(MachineState.VERIFYING, sm.state.value)
+
+        // Exhaustion locks autoplay
+        sm.stepOnce() // VERIFYING fails -> IDLE with autoplayLocked
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertTrue(sm.isAutoplayLocked())
+        assertNull(sm.lastAutoclickedFenForTest())
+
+        // Resync unlocks cleanly while preserving boardRegion
+        sm.resync()
+        sm.processPendingCommands()
+        assertFalse(sm.isAutoplayLocked())
+        assertEquals(TEST_REGION, sm.boardRegion.value)
+    }
+
+    @Test
+    fun `promotion unresolved retries slot only then locks and resync unlocks`() = runTest {
+        val dispatcher = FakeMoveDispatcher(initialArmed = true).apply {
+            nextExecuteResult = MoveDispatchResult(MoveDispatchStatus.PROMOTION_UNRESOLVED, didClickMove = true)
+            nextSlotClickResult = true
+        }
+        val tracker = ScriptedTracker(resolvedOrientation = BoardOrientation.BLACK_BOTTOM)
+        // Calibrate on PROMO_PRE_FEN, then during VERIFYING scrim causes detect() == null
+        tracker.enqueueFen(PROMO_PRE_FEN, PROMO_PRE_FEN, null, null, null, null, null, null)
+        val engine = FakeEnginePort(bestMove = "g2g1q")
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame())
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            moveDispatcher = dispatcher,
+            trackerPort = tracker,
+            enginePort = engine,
+            initialConfig = ChessConfig(
+                mode = AppMode.AUTOCLICK,
+                orientation = BoardOrientation.BLACK_BOTTOM,
+                delaySeconds = 0f,
+                requireArm = false,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+            verifyTimeoutMs = 25L,
+            verifyPollIntervalMs = 5L,
+            monotonicNowMs = { testScheduler.currentTime },
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        for (i in 0 until 20) {
+            if (sm.state.value == MachineState.CLICKING) break
+            sm.stepOnce()
+            kotlinx.coroutines.delay(5)
+        }
+        assertEquals(MachineState.CLICKING, sm.state.value)
+
+        // Initial executeMove returns PROMOTION_UNRESOLVED -> VERIFYING (no premature FEN commit!)
+        sm.stepOnce()
+        assertEquals(1, dispatcher.executedMoves.size)
+        assertEquals(MachineState.VERIFYING, sm.state.value)
+        assertNull(sm.lastAutoclickedFenForTest())
+
+        // Scrim occludes board (null FENs) -> VERIFYING triggers slot-only retry via CLICKING
+        tracker.enqueueFen(null, null, null, null, null, null, null)
+        sm.stepOnce()
+        assertEquals(MachineState.CLICKING, sm.state.value)
+
+        // CLICKING must invoke ONLY clickPromotionSlot (never re-drag g2->g1!)
+        sm.stepOnce()
+        assertEquals(1, dispatcher.executedMoves.size)
+        assertEquals(listOf("g1" to 'q'), dispatcher.slotClicks)
+        assertEquals(MachineState.VERIFYING, sm.state.value)
+
+        // Still occluded after slot retry -> locks cleanly
+        tracker.enqueueFen(null, null, null, null, null)
+        sm.stepOnce()
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertTrue(sm.isAutoplayLocked())
+
+        // Resync releases lock
+        sm.resync()
+        sm.processPendingCommands()
+        assertFalse(sm.isAutoplayLocked())
+    }
+
+    @Test
+    fun `auto queen q promotion adopted when engine wanted underpromotion n`() = runTest {
+        val dispatcher = FakeMoveDispatcher(initialArmed = true)
+        val tracker = ScriptedTracker(resolvedOrientation = BoardOrientation.BLACK_BOTTOM).apply {
+            enqueueFen(PROMO_PRE_FEN, PROMO_PRE_FEN, PROMO_Q_FEN)
+        }
+        val engine = FakeEnginePort(bestMove = "g2g1n")
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame())
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            moveDispatcher = dispatcher,
+            trackerPort = tracker,
+            enginePort = engine,
+            initialConfig = ChessConfig(
+                mode = AppMode.AUTOCLICK,
+                orientation = BoardOrientation.BLACK_BOTTOM,
+                delaySeconds = 0f,
+                requireArm = false,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+            verifyTimeoutMs = 100L,
+            verifyPollIntervalMs = 5L,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        for (i in 0 until 20) {
+            if (sm.state.value == MachineState.CLICKING) break
+            sm.stepOnce()
+            kotlinx.coroutines.delay(5)
+        }
+        sm.stepOnce() // CLICKING -> VERIFYING
+        assertEquals(MachineState.VERIFYING, sm.state.value)
+
+        // Real board settles on Queen (PROMO_Q_FEN) instead of Knight -> Auto-Queen adopted!
+        sm.stepOnce()
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertFalse(sm.isAutoplayLocked())
+        assertEquals(PROMO_Q_FEN, sm.telemetry.value.currentFen)
+        assertNotNull(sm.lastAutoclickedFenForTest())
+    }
+
+    @Test
+    fun `foreground app switch, display rotation, and projection stop auto-disarm autoclick`() = runTest {
+        val dispatcher = FakeMoveDispatcher(initialArmed = true)
+        val overlay = FakeOverlayController()
+        val tracker = ScriptedTracker().apply { enqueueFen(START_FEN) }
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame())
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            overlayController = overlay,
+            moveDispatcher = dispatcher,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(mode = AppMode.AUTOCLICK, requireArm = true),
+            initialRegion = TEST_REGION,
+        )
+
+        // 1. Arm inside our app -> switch to Lichess (stays armed) -> switch to WhatsApp (auto-disarms!)
+        sm.armAutoclick()
+        sm.processPendingCommands()
+        assertTrue(sm.telemetry.value.autoclickArmed)
+
+        sm.onForegroundPackageChanged("com.chessscreenanalyzer.android")
+        sm.processPendingCommands()
+        assertTrue(sm.telemetry.value.autoclickArmed)
+
+        sm.onForegroundPackageChanged("org.lichess.mobileapp")
+        sm.processPendingCommands()
+        assertTrue(sm.telemetry.value.autoclickArmed)
+
+        sm.onForegroundPackageChanged("com.whatsapp")
+        sm.processPendingCommands()
+        assertFalse(sm.telemetry.value.autoclickArmed)
+        assertFalse(dispatcher.armed.value)
+        assertTrue(dispatcher.emergencyAbortCalls >= 1)
+
+        // 2. Re-arm -> display rotation moves region out of bounds -> auto-disarm + PAUSED
+        sm.armAutoclick()
+        sm.processPendingCommands()
+        assertTrue(sm.telemetry.value.autoclickArmed)
+
+        sm.onDisplayGeometryChanged(ScreenRect(0, 0, 2400, 300)) // TEST_REGION bottom=500 > 300
+        sm.processPendingCommands()
+        assertFalse(sm.telemetry.value.autoclickArmed)
+        assertEquals(MachineState.PAUSED, sm.state.value)
+
+        // 3. Resume + re-arm -> projection stopped -> auto-disarm + PAUSED
+        sm.setPaused(false)
+        sm.armAutoclick()
+        sm.processPendingCommands()
+        assertTrue(sm.telemetry.value.autoclickArmed)
+
+        sm.onProjectionStopped()
+        sm.processPendingCommands()
+        assertFalse(sm.telemetry.value.autoclickArmed)
+        assertEquals(MachineState.PAUSED, sm.state.value)
+        assertTrue(sm.telemetry.value.statusMessage.contains("capture stopped", ignoreCase = true))
+    }
+
+    @Test
+    fun `zero idle strobing during overlay and immediate detection when suggested move played`() = runTest {
+        var fakeNow = 10_000L
+        val overlay = FakeOverlayController(initialFlagSecure = FlagSecureMode.BLACKED_OUT)
+        // Thin stroke occlusion along e2 -> e4 center leaves square corners/quadrants clear (>70%)
+        val e2Center = TEST_REGION.squareToScreen("e2", BoardOrientation.WHITE_BOTTOM)
+        val e4Center = TEST_REGION.squareToScreen("e4", BoardOrientation.WHITE_BOTTOM)
+        overlay.customOcclusionStrokes = listOf(
+            OcclusionStroke(
+                x1 = e2Center.first.toFloat(),
+                y1 = e2Center.second.toFloat(),
+                x2 = e4Center.first.toFloat(),
+                y2 = e4Center.second.toFloat(),
+                halfWidthPx = 4f,
+            ),
+        )
+
+        val readerBackend = FakeReaderBackend(
+            ArrayDeque(
+                listOf(
+                    START_FEN to 0.99f, // calibrate
+                    START_FEN to 0.99f, // boardMatchesBase() in ANALYZING
+                    AFTER_E4_FEN to 0.99f, // after player plays suggested move e2->e4
+                    AFTER_E4_FEN to 0.99f,
+                ),
+            ),
+        )
+        val boardReader = FenifyBoardReader(readerBackend)
+        val tracker = NeuralBoardTracker(BoardOrientation.WHITE_BOTTOM, "w", boardReader)
+
+        val staticFrame = squarePatchFrame(TEST_REGION, BoardOrientation.WHITE_BOTTOM, setOf("e2"))
+        val movedFrame = squarePatchFrame(TEST_REGION, BoardOrientation.WHITE_BOTTOM, setOf("e4"))
+        val frameSrc = FakeFrameSource()
+        frameSrc.pushFrame(staticFrame) // calibrate
+        frameSrc.pushFrame(staticFrame) // boardMatchesBase() in ANALYZING
+
+        val engine = FakeEnginePort(bestMove = "e2e4")
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            overlayController = overlay,
+            boardReader = boardReader,
+            tracker = tracker,
+            enginePort = engine,
+            initialConfig = ChessConfig(
+                mode = AppMode.OVERLAY,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                delaySeconds = 0f,
+                dismissSeconds = 0.6f,
+                fps = 10f,
+            ),
+            initialRegion = TEST_REGION,
+            monotonicNowMs = { fakeNow + testScheduler.currentTime },
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        for (i in 0 until 20) {
+            if (sm.state.value == MachineState.SHOWING_OVERLAY) break
+            sm.stepOnce()
+            kotlinx.coroutines.delay(5)
+        }
+        assertEquals(MachineState.SHOWING_OVERLAY, sm.state.value)
+
+        // Feed static frames while advancing clock < dismissSeconds: ZERO temp hides (zero idle strobing!)
+        repeat(4) {
+            frameSrc.pushFrame(staticFrame)
+        }
+        frameSrc.pushFrame(movedFrame) // 5th frame: motion detected -> SETTLING
+        frameSrc.pushFrame(movedFrame) // 6th frame: motion settled -> CHANGED
+        frameSrc.pushFrame(movedFrame) // 7th frame: clean frame read after single temp hide
+
+        val callsBefore = overlay.tempHideCalls.size
+        sm.stepOnce()
+        // Verify movedFrame triggered exit with ONLY 1 temp hide pair (true, false) and before 600ms timeout!
+        assertEquals(listOf(true, false), overlay.tempHideCalls.drop(callsBefore))
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertTrue(overlay.clearCalls >= 1)
+    }
+
+    @Test
+    fun `flag secure pass through skips overlay blanking completely`() = runTest {
+        val overlay = FakeOverlayController(initialFlagSecure = FlagSecureMode.PASS_THROUGH)
+        val tracker = ScriptedTracker().apply {
+            enqueueFen(START_FEN, AFTER_E4_FEN)
+        }
+        val staticFrame = squarePatchFrame(TEST_REGION, BoardOrientation.WHITE_BOTTOM, setOf("e2"))
+        val movedFrame = squarePatchFrame(TEST_REGION, BoardOrientation.WHITE_BOTTOM, setOf("e4"))
+        val frameSrc = FakeFrameSource().apply {
+            pushFrame(staticFrame) // calibrate
+            pushFrame(movedFrame) // motion -> SETTLING
+            pushFrame(movedFrame) // settled -> CHANGED during SHOWING_OVERLAY
+            pushFrame(movedFrame) // clean frame read without blanking
+        }
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            overlayController = overlay,
+            trackerPort = tracker,
+            enginePort = FakeEnginePort(bestMove = "e2e4"),
+            initialConfig = ChessConfig(
+                mode = AppMode.OVERLAY,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                delaySeconds = 0f,
+                dismissSeconds = 0.5f,
+            ),
+            initialRegion = TEST_REGION,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        for (i in 0 until 20) {
+            if (sm.state.value == MachineState.SHOWING_OVERLAY) break
+            sm.stepOnce()
+            kotlinx.coroutines.delay(5)
+        }
+        sm.stepOnce() // detects movedFrame -> dismisses WITHOUT ever calling setOverlayTemporarilyHidden!
+        assertTrue(overlay.tempHideCalls.isEmpty())
+    }
+
+    @Test
+    fun `yolo auto detect locates board, closes yolo session immediately, and transitions to calibrate`() = runTest {
+        val overlay = FakeOverlayController()
+        val closeCount = AtomicInteger(0)
+        val fakeYoloBackend = object : YoloLocatorBackend {
+            override val providerName: String = "CPU"
+            override fun isAvailable(): Boolean = true
+            override fun run(inputTensor: FloatBuffer): YoloRawOutput {
+                // Output [17, 20] (rows < cols -> transposed to 20 preds x 17 attrs)
+                val cols = 20
+                val data = FloatArray(17 * cols)
+                data[0 * cols + 0] = 320f
+                data[1 * cols + 0] = 320f
+                data[2 * cols + 0] = 320f
+                data[3 * cols + 0] = 320f
+                data[4 * cols + 0] = 0.95f
+                return YoloRawOutput(data = data, rows = 17, cols = cols)
+            }
+
+            override fun close() {
+                closeCount.incrementAndGet()
+            }
+        }
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame(width = 640, height = 640))
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            overlayController = overlay,
+            yoloLocator = YoloBoardLocator(fakeYoloBackend),
+        )
+
+        sm.autoDetectBoard()
+        sm.processPendingCommands()
+
+        assertEquals(1, closeCount.get())
+        assertEquals(ScreenRect(160, 160, 320, 320), sm.boardRegion.value)
+        assertEquals(MachineState.CALIBRATE, sm.state.value)
+        assertEquals(1, overlay.flashedRegions.size)
+    }
+
+    @Test
+    fun `logs ring buffer is capped at 250 lines`() = runTest {
+        val sm = AnalysisStateMachine()
+        repeat(300) { idx ->
+            sm.setPaused(idx % 2 == 0)
+            sm.processPendingCommands()
+        }
+        assertTrue(sm.logs.value.size <= AnalysisStateMachine.MAX_LOG_LINES)
+        assertEquals(AnalysisStateMachine.MAX_LOG_LINES, sm.logs.value.size)
+    }
+
+    @Test
+    fun `multipv3 dense occlusion triggers periodic peek only after 1000ms`() = runTest {
+        var fakeNow = 1_000L
+        val overlay = FakeOverlayController(initialFlagSecure = FlagSecureMode.BLACKED_OUT)
+        // Completely occlude e2 square via a thick stroke so unmaskedCount < 2 -> needsPeriodicPeek=true
+        val b = TEST_REGION.squareBounds("e2", BoardOrientation.WHITE_BOTTOM)
+        overlay.customOcclusionStrokes = listOf(
+            OcclusionStroke(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat(), halfWidthPx = 40f),
+        )
+
+        val showOverlayTimes = ArrayDeque(listOf(1_200L, 1_600L, 2_100L, 2_100L, 7_000L))
+        var smRef: AnalysisStateMachine? = null
+        val timedFrameSrc = object : ScreenFrameSource {
+            override val captureBounds = MutableStateFlow<ScreenRect?>(DISPLAY_BOUNDS)
+            override val singleAppDetected = MutableStateFlow(false)
+            override val captureActive = MutableStateFlow(true)
+            override suspend fun acquireLatestFrame(): CapturedFrame {
+                if (smRef?.state?.value == MachineState.SHOWING_OVERLAY && showOverlayTimes.isNotEmpty()) {
+                    fakeNow = showOverlayTimes.removeFirst()
+                }
+                return squarePatchFrame(TEST_REGION, BoardOrientation.WHITE_BOTTOM, setOf("e2"))
+            }
+
+            override suspend fun acquireNextNonNullFrame(timeoutMs: Long): CapturedFrame =
+                acquireLatestFrame()
+        }
+
+        val sm = AnalysisStateMachine(
+            frameSource = timedFrameSrc,
+            overlayController = overlay,
+            trackerPort = ScriptedTracker().apply { enqueueFen(START_FEN, START_FEN, AFTER_E4_FEN) },
+            enginePort = FakeEnginePort(bestMove = "e2e4"),
+            initialConfig = ChessConfig(
+                mode = AppMode.OVERLAY,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                delaySeconds = 0f,
+                dismissSeconds = 5.0f,
+                fps = 10f,
+            ),
+            initialRegion = TEST_REGION,
+            monotonicNowMs = { fakeNow },
+        )
+        smRef = sm
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        for (i in 0 until 20) {
+            if (sm.state.value == MachineState.SHOWING_OVERLAY) break
+            sm.stepOnce()
+            kotlinx.coroutines.delay(5)
+        }
+        assertEquals(MachineState.SHOWING_OVERLAY, sm.state.value)
+
+        overlay.tempHideCalls.clear()
+        sm.stepOnce() // 1200ms (skip), 1600ms (skip), 2100ms (>=1000ms -> 1 peek -> AFTER_E4_FEN -> exits!)
+        assertEquals(listOf(true, false), overlay.tempHideCalls)
+        assertEquals(MachineState.IDLE, sm.state.value)
+    }
+
+    @Test
+    fun `calibrate emits hint on 3rd failure and keeps region across 10 failures`() = runTest {
+        val tracker = ScriptedTracker().apply {
+            repeat(12) { enqueueFen(null) }
+        }
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame())
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            trackerPort = tracker,
+            initialRegion = TEST_REGION,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        assertEquals(MachineState.CALIBRATE, sm.state.value)
+
+        sm.stepOnce() // fail 1
+        sm.stepOnce() // fail 2
+        assertFalse(sm.telemetry.value.statusMessage.contains("No chessboard detected"))
+        sm.stepOnce() // fail 3 -> actionable hint!
+        assertTrue(sm.telemetry.value.statusMessage.contains("No chessboard detected"))
+
+        repeat(7) { sm.stepOnce() } // fails 4..10 -> keeps CALIBRATE (does not reset region!)
+        assertEquals(MachineState.CALIBRATE, sm.state.value)
+        assertEquals(TEST_REGION, sm.boardRegion.value)
+
+        // Without region, INIT goes to REGION_SELECT
+        val smNoRegion = AnalysisStateMachine(frameSource = frameSrc, trackerPort = tracker)
+        smNoRegion.stepOnce()
+        assertEquals(MachineState.REGION_SELECT, smNoRegion.state.value)
+    }
+}

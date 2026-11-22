@@ -1,0 +1,58 @@
+# CLAUDE.md — ChessScreenAnalyzerAndroid
+
+## Project Overview
+
+Root-free, universal native Android 10–17 (`minSdk = 29`, `targetSdk = 36`, `compileSdk = 36`) `arm64-v8a` application porting the full **ChessScreenAnalyzer** desktop suite to Kotlin + Jetpack Compose + Coroutines/Flow:
+
+- **`:core:model`** — Pure Kotlin domain contracts (`ChessConfig`, `ScreenRect`, `AnalysisResult`, `AnalysisLine`, `WdlStats`, `TelemetrySnapshot`, `MachineState`, `BoardOrientation`, `FlagSecureMode`, `PromotionProfile`, `GestureStyle`).
+- **`:core:chess`** — Pure Kotlin 64-bit bitboard chess engine & move/FEN/SAN validator verified against `contracts/parity_vectors.json` (`perft(1..5)` + 10,000 `python-chess` parity positions + 1-ply/2-ply board diff matching with 0 mismatches).
+- **`:core:vision`** — C++17 NEON JNI preprocessor (`libvision_prep.so`) + ONNX Runtime Android `1.32.0` (`XNNPACK` execution provider), `FenifyBoardReader` (`board_reader.onnx`, 64×13 piece classifier), `YoloBoardLocator` (`chess_yolo.onnx`, unloaded immediately after `Auto-Detect` via `closeYolo()`), `SobelBoardSnapper`, `NeuralBoardTracker`, and mask-aware `FrameChangeDetector`.
+- **`:core:engine`** — Cross-compiled Stockfish 19 (`libstockfish.so` with embedded `nn-1a298aa575a0.nnue`) + parent-death orphan reaper (`libsf_reap_wrapper.so` via `prctl(PR_SET_PDEATHSIG, SIGKILL)`), `StockfishUciClient`, and `ThermalGovernor`.
+- **`:core:controller`** — `AnalysisStateMachine` (`INIT`, `REGION_SELECT`, `CALIBRATE`, `IDLE`, `PAUSED`, `WAITING_OPPONENT`, `DETECTED_MOVE`, `ANALYZING`, `SHOWING_OVERLAY`, `CLICKING`, `VERIFYING`), `PreferencesRepository` (DataStore), and promotion-aware verification.
+- **`:service:capture`** — `ScreenCaptureForegroundService` (`foregroundServiceType="mediaProjection"`), `MediaProjectionController`, `DisplayGeometryTracker` (`WindowMetrics` + `getLocationOnScreen()` offset subtraction), and `SingleAppCaptureDetector`.
+- **`:service:overlay`** — Non-touchable `TYPE_APPLICATION_OVERLAY` board canvas (`OverlayCanvasRenderer`: MultiPV 1–3 arrows, opponent threat dashed arrow, hollow corner brackets, docked eval bar), draggable HUD pill (`FloatingHudPillView`), `RegionSelectorOverlayView` with live 8×8 grid & loupe, and `FlagSecureProbeOverlay` (`64×64` runtime self-capture probe + `SurfaceControl.Transaction` zero-strobing fallback).
+- **`:service:autoclick`** — Opt-in `ChessAccessibilityService` (`canPerformGestures="true"`, `canRetrieveWindowContent="false"`), `GestureExecutor` (Tap-Tap default + curved Drag with `28 dp` inward edge-file clamp), and `PromotionCoordinator` (inward promotion slot geometry + hybrid neural `square_probs` picker localization for Lichess `[q,n,r,b]` & Chess.com `[q,r,b,n]`).
+- **`:app`** — Matte-Obsidian Jetpack Compose UI (`DashboardScreen`, `SettingsScreen`, `OnboardingWizardScreen`, `LogConsoleSheet`), `OemGuidanceProvider` (runtime-only non-blocking tips for AOSP, Samsung One UI, Xiaomi HyperOS, OPPO/OnePlus/Realme ColorOS/OxygenOS), and `full` / `slim` product flavors.
+
+---
+
+## Windows Host Toolchain & Environment Invariants
+
+1. **JDK 21 (`JAVA_HOME`):**
+   - Windows `PATH` defaults to Oracle JRE 1.8 (no `javac`). Always set `JAVA_HOME` to Android Studio's bundled JBR 21 before running Gradle or `android` CLI:
+     ```powershell
+     $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+     $env:ANDROID_HOME = "C:\Users\hamid\AppData\Local\Android\Sdk"
+     ```
+2. **Android SDK `adb.exe`:**
+   - Always invoke the SDK platform-tools binary explicitly (`C:\Users\hamid\AppData\Local\Android\Sdk\platform-tools\adb.exe`) so WinGet's `adb` on `PATH` does not trigger server version conflicts.
+3. **16 KB (`0x4000`) Page Size Compliance (Android 15/16/17+):**
+   - All native `.so` binaries (`libstockfish.so`, `libsf_reap_wrapper.so`, `libvision_prep.so`, `libonnxruntime.so`) MUST maintain `PT_LOAD` alignment `0x4000` (`-Wl,-z,max-page-size=16384`) and packaged APKs must pass `zipalign -c -P 16 -v 4`.
+4. **Universal Android First:**
+   - Never hardcode device models, screen resolutions, or OEM-specific core logic. `Build.MANUFACTURER` / `Build.BRAND` is inspected **only** in `OemGuidanceProvider` for optional onboarding helper cards.
+
+---
+
+## Build, Test & Verification Commands
+
+```powershell
+$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+$env:ANDROID_HOME = "C:\Users\hamid\AppData\Local\Android\Sdk"
+
+# Run all unit tests across all 9 modules + both flavors
+.\gradlew.bat test testFullDebugUnitTest testSlimDebugUnitTest --console=plain
+
+# Lint & assemble both full (bundled ONNX models) and slim (SAF runtime model import) APKs
+.\gradlew.bat lintFullDebug assembleFullDebug assembleSlimDebug --console=plain
+
+# Render Jetpack Compose @Preview screens
+& "C:\Users\hamid\AppData\AndroidCLI\android.exe" preview render --component-tree `
+  --output "build\compose-preview" "gradle://.?:app@fullDebug" `
+  --fqn "com.chessscreenanalyzer.android.ui.screens.DashboardScreenKt.DashboardPreview" `
+  --fqn "com.chessscreenanalyzer.android.ui.screens.SettingsScreenKt.SettingsPreview" `
+  --fqn "com.chessscreenanalyzer.android.ui.screens.OnboardingWizardScreenKt.OnboardingPreview" `
+  --fqn "com.chessscreenanalyzer.android.ui.screens.LogConsoleSheetKt.LogConsolePreview"
+
+# Run instrumented hardware pipeline verification on connected device
+.\gradlew.bat connectedFullDebugAndroidTest --console=plain
+```

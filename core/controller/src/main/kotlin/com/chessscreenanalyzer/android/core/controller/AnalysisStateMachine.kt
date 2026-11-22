@@ -1,0 +1,2316 @@
+package com.chessscreenanalyzer.android.core.controller
+
+import com.chessscreenanalyzer.android.core.chess.BoardDiffMatcher
+import com.chessscreenanalyzer.android.core.chess.ChessBoard
+import com.chessscreenanalyzer.android.core.chess.Move
+import com.chessscreenanalyzer.android.core.chess.Piece
+import com.chessscreenanalyzer.android.core.engine.StockfishUciClient
+import com.chessscreenanalyzer.android.core.engine.ThermalGovernor
+import com.chessscreenanalyzer.android.core.model.AnalysisResult
+import com.chessscreenanalyzer.android.core.model.AppMode
+import com.chessscreenanalyzer.android.core.model.BoardOrientation
+import com.chessscreenanalyzer.android.core.model.ChessConfig
+import com.chessscreenanalyzer.android.core.model.FlagSecureMode
+import com.chessscreenanalyzer.android.core.model.GestureStyle
+import com.chessscreenanalyzer.android.core.model.MachineState
+import com.chessscreenanalyzer.android.core.model.ScreenRect
+import com.chessscreenanalyzer.android.core.model.TelemetrySnapshot
+import com.chessscreenanalyzer.android.core.vision.FenifyBoardReader
+import com.chessscreenanalyzer.android.core.vision.FrameChangeDecision
+import com.chessscreenanalyzer.android.core.vision.FrameChangeDetector
+import com.chessscreenanalyzer.android.core.vision.NeuralBoardTracker
+import com.chessscreenanalyzer.android.core.vision.YoloBoardLocator
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Finite state machine driving capture -> change detection -> vision -> Stockfish UCI -> overlay/autoclick.
+ *
+ * 1:1 port of desktop `src/controller/state_machine.py` with Android-hardened additions:
+ * - Mask-aware [FrameChangeDetector] integration with zero idle overlay strobing
+ * - [FlagSecureMode.PASS_THROUGH] blanking bypass
+ * - Foreground-package, display-geometry, and MediaProjection-stop auto-disarm
+ * - Promotion-aware `VERIFYING` (slot-only retry max 1, Auto-Queen adoption, resync unlock)
+ * - Mid-turn arming Cases A, B, and C
+ */
+class AnalysisStateMachine(
+    private val frameSource: ScreenFrameSource? = null,
+    private val overlayController: OverlayController? = null,
+    private val moveDispatcher: MoveDispatcher? = null,
+    private val regionSelector: RegionSelectorPort? = null,
+    private val preferencesRepository: PreferencesRepository? = null,
+    private val boardReader: FenifyBoardReader? = null,
+    tracker: NeuralBoardTracker? = null,
+    private val yoloLocator: YoloBoardLocator? = null,
+    private val frameChangeDetector: FrameChangeDetector = FrameChangeDetector(),
+    stockfishClient: StockfishUciClient? = null,
+    private val thermalGovernor: ThermalGovernor? = null,
+    initialConfig: ChessConfig = ChessConfig(),
+    initialRegion: ScreenRect? = null,
+    private val enginePort: AnalysisEnginePort? = stockfishClient?.let(::StockfishEnginePort),
+    trackerPort: BoardTrackerPort? = null,
+    private val ownPackageName: String? = DEFAULT_OWN_PACKAGE,
+    private val gateIdleOnFrameChange: Boolean = true,
+    private val verifyTimeoutMs: Long = DEFAULT_VERIFY_TIMEOUT_MS,
+    private val verifyPollIntervalMs: Long = DEFAULT_VERIFY_POLL_INTERVAL_MS,
+    private val maxVerifyRetries: Int = DEFAULT_MAX_VERIFY_RETRIES,
+    private val maxDetectionFailures: Int = DEFAULT_MAX_DETECTION_FAILURES,
+    private val monotonicNowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.Default,
+) {
+    private val effectiveTracker: BoardTrackerPort? = trackerPort
+        ?: tracker?.let(::NeuralBoardTrackerPort)
+        ?: boardReader?.let { reader ->
+            val initOrient = initialConfig.sanitized().orientation
+            val initTurn = if (initOrient == BoardOrientation.BLACK_BOTTOM) "b" else "w"
+            NeuralBoardTrackerPort(NeuralBoardTracker(initOrient, initTurn, reader))
+        }
+
+    // ---- Public reactive state ----
+    private val _state = MutableStateFlow(MachineState.INIT)
+    val state: StateFlow<MachineState> = _state.asStateFlow()
+
+    private val _configFlow = MutableStateFlow(initialConfig.sanitized())
+    val configFlow: StateFlow<ChessConfig> = _configFlow.asStateFlow()
+
+    private val _boardRegion = MutableStateFlow(initialRegion?.takeIf { it.isValid })
+    val boardRegion: StateFlow<ScreenRect?> = _boardRegion.asStateFlow()
+
+    private val _logs = MutableStateFlow<List<String>>(emptyList())
+    val logs: StateFlow<List<String>> = _logs.asStateFlow()
+
+    private val _telemetry = MutableStateFlow(
+        TelemetrySnapshot(
+            state = MachineState.INIT,
+            resolvedOrientation = resolveInitialOrientation(initialConfig.sanitized().orientation),
+            autoclickArmed = !initialConfig.sanitized().requireArm,
+            overlayEnabled = initialConfig.sanitized().overlayEnabled,
+            thermalStatus = thermalGovernor?.thermalLevel?.value?.label ?: "NONE",
+        ),
+    )
+    val telemetry: StateFlow<TelemetrySnapshot> = _telemetry.asStateFlow()
+
+    // ---- Command queue & wakeup ----
+    private sealed interface FsmCommand {
+        data object TogglePause : FsmCommand
+        data class SetPaused(val paused: Boolean) : FsmCommand
+        data class SetMode(val mode: AppMode) : FsmCommand
+        data class SetOrientation(val orientation: BoardOrientation) : FsmCommand
+        data class SetAutoclickArmed(val armed: Boolean) : FsmCommand
+        data object EmergencyAbort : FsmCommand
+        data class AutoDetectBoard(val excludeRects: List<ScreenRect>) : FsmCommand
+        data object RequestRegionSelect : FsmCommand
+        data class ApplyManualRegion(val rect: ScreenRect) : FsmCommand
+        data object Resync : FsmCommand
+        data class SetOverlayEnabled(val enabled: Boolean) : FsmCommand
+        data object ToggleOverlay : FsmCommand
+        data class UpdateConfig(val transform: (ChessConfig) -> ChessConfig) : FsmCommand
+        data class ForegroundPackageChanged(val packageName: String?) : FsmCommand
+        data class ForceAppSwitchDisarm(val packageName: String) : FsmCommand
+        data class DisplayGeometryChanged(val newBounds: ScreenRect) : FsmCommand
+        data object ProjectionStopped : FsmCommand
+    }
+
+    private val commandQueue = ConcurrentLinkedQueue<FsmCommand>()
+    private val wakeChannel = Channel<Unit>(Channel.CONFLATED)
+
+    // ---- Loop lifecycle ----
+    private val loopLock = Any()
+    private var loopJob: Job? = null
+    private var parentScope: CoroutineScope? = null
+    private var fallbackAnalysisScope: CoroutineScope? = null
+    private val stopRequested = AtomicBoolean(false)
+    private var prefsLoaded = false
+    private var configExplicitlyModified = false
+    private var regionExplicitlyModified = false
+
+    // ---- Internal FSM state ----
+    private var currentState: MachineState = MachineState.INIT
+    private var config: ChessConfig = _configFlow.value
+    private var resolvedOrientation: BoardOrientation = resolveInitialOrientation(config.orientation)
+    private var ourColor: String = colorForOrientation(resolvedOrientation)
+
+    private var paused: Boolean = false
+    private var autoclickArmed: Boolean = !config.requireArm
+    private var overlayEnabled: Boolean = config.overlayEnabled
+    private var overlayVisible: Boolean = false
+
+    private var lastStableFen: String? = null
+    private var lastBaseFen: String? = null
+    private var lastBestMoveUci: String? = null
+    private var lastAnalysisResult: AnalysisResult? = null
+    private var pendingFen: String? = null
+    private var pendingCount: Int = 0
+
+    // ---- Analysis state ----
+    private val analysisLock = Any()
+    private val analysisGeneration = AtomicLong(0L)
+    private var activeCancelFlag = AtomicBoolean(false)
+    private var activeAnalysisJob: Job? = null
+    @Volatile
+    private var analysisDone: Boolean = false
+    @Volatile
+    private var analysisMove: String? = null
+    @Volatile
+    private var analysisScore: Int? = null
+    @Volatile
+    private var analysisResult: AnalysisResult? = null
+    private var analysisStartedAtMs: Long = 0L
+    private var delayStartMs: Long = 0L
+    private var lastLatencyMs: Float = 0f
+
+    // ---- Verification & promotion state ----
+    private var expectedFen: String? = null
+    private var verifyRetries: Int = 0
+    private var autoplayLocked: Boolean = false
+    private var lastAutoclickedFen: String? = null
+    private var executeOnAnalysisReady: Boolean = false
+    private var pendingPromotionMove: String? = null
+    private var promoSlotRetries: Int = 0
+    private var retryPromoSlotOnly: Boolean = false
+
+    // ---- Safety & telemetry tracking ----
+    private val safetyLock = Any()
+    private var armedTargetPackage: String? = null
+    private var latestForegroundPackage: String? = null
+    private var lastDisplayBounds: ScreenRect? = null
+    private val emergencyAbortFlag = AtomicBoolean(false)
+
+    private var detectionFailures: Int = 0
+    private var lowConfWarningActive: Boolean = false
+    private var gameOverReported: Boolean = false
+    private var statusMessage: String = "Initialized"
+    private var lastTelemetryEmitMs: Long = 0L
+    private var lastIdlePeekAtMs: Long = 0L
+    private val fpsTimestamps = ArrayDeque<Long>(24)
+
+    // ---- Log ring buffer ----
+    private val logLock = Any()
+    private val logRing = ArrayDeque<String>(MAX_LOG_LINES + 1)
+    private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    init {
+        moveDispatcher?.setArmed(autoclickArmed)
+        overlayController?.setOrientation(resolvedOrientation)
+        overlayController?.updateDisplayConfig(config)
+        effectiveTracker?.setPreferredTurn(ourColor)
+        appendLog("INFO", "AnalysisStateMachine initialized (mode=${config.mode.id}, orient=$resolvedOrientation)")
+    }
+
+    // ------------------------------------------------------------------
+    // Public lifecycle & controls
+    // ------------------------------------------------------------------
+
+    fun startLoop(scope: CoroutineScope) {
+        synchronized(loopLock) {
+            if (loopJob?.isActive == true) return
+            stopRequested.set(false)
+            parentScope = scope
+            loopJob = scope.launch(ioDispatcher) {
+                runLoopInternal()
+            }
+        }
+    }
+
+    fun stopLoop() {
+        stopRequested.set(true)
+        cancelAnalysis()
+        synchronized(loopLock) {
+            loopJob?.cancel()
+            loopJob = null
+        }
+        clearOverlay()
+        wake()
+    }
+
+    fun togglePause() {
+        enqueue(FsmCommand.TogglePause)
+    }
+
+    fun setPaused(paused: Boolean) {
+        enqueue(FsmCommand.SetPaused(paused))
+    }
+
+    fun setMode(mode: AppMode) {
+        enqueue(FsmCommand.SetMode(mode))
+    }
+
+    fun setOrientation(orient: BoardOrientation) {
+        enqueue(FsmCommand.SetOrientation(orient))
+    }
+
+    fun armAutoclick() {
+        setAutoclickArmed(true)
+    }
+
+    fun disarmAutoclick() {
+        setAutoclickArmed(false)
+    }
+
+    fun setAutoclickArmed(armed: Boolean) {
+        if (!armed) {
+            moveDispatcher?.setArmed(false)
+            synchronized(safetyLock) {
+                armedTargetPackage = null
+            }
+        }
+        enqueue(FsmCommand.SetAutoclickArmed(armed))
+    }
+
+    fun emergencyAbort() {
+        emergencyAbortFlag.set(true)
+        autoclickArmed = false
+        executeOnAnalysisReady = false
+        synchronized(safetyLock) {
+            armedTargetPackage = null
+        }
+        moveDispatcher?.emergencyAbort()
+        moveDispatcher?.setArmed(false)
+        cancelAnalysis()
+        enqueue(FsmCommand.EmergencyAbort)
+    }
+
+    fun autoDetectBoard(excludeRects: List<ScreenRect> = emptyList()) {
+        enqueue(FsmCommand.AutoDetectBoard(excludeRects.toList()))
+    }
+
+    fun requestRegionSelect() {
+        enqueue(FsmCommand.RequestRegionSelect)
+    }
+
+    fun applyManualRegion(rect: ScreenRect) {
+        if (!rect.isValid) {
+            appendLog("WARN", "Ignoring invalid manual board region: $rect")
+            return
+        }
+        regionExplicitlyModified = true
+        enqueue(FsmCommand.ApplyManualRegion(rect))
+    }
+
+    fun resync() {
+        enqueue(FsmCommand.Resync)
+    }
+
+    fun toggleOverlay() {
+        enqueue(FsmCommand.ToggleOverlay)
+    }
+
+    fun setOverlayEnabled(enabled: Boolean) {
+        enqueue(FsmCommand.SetOverlayEnabled(enabled))
+    }
+
+    fun updateConfig(transform: (ChessConfig) -> ChessConfig) {
+        configExplicitlyModified = true
+        enqueue(FsmCommand.UpdateConfig(transform))
+    }
+
+    fun onForegroundPackageChanged(packageName: String?) {
+        val pkg = packageName?.takeIf { it.isNotBlank() }
+        var triggerImmediateAbort = false
+        synchronized(safetyLock) {
+            if (pkg != null) {
+                latestForegroundPackage = pkg
+                if (autoclickArmed) {
+                    val target = armedTargetPackage
+                    if (target == null) {
+                        // Allow arming inside our own app before switching to the chess app.
+                        if (pkg != ownPackageName) {
+                            armedTargetPackage = pkg
+                        }
+                    } else if (pkg != target) {
+                        triggerImmediateAbort = true
+                    }
+                }
+            }
+        }
+        if (triggerImmediateAbort && pkg != null) {
+            autoclickArmed = false
+            executeOnAnalysisReady = false
+            moveDispatcher?.emergencyAbort()
+            moveDispatcher?.setArmed(false)
+            enqueue(FsmCommand.ForceAppSwitchDisarm(pkg))
+        } else {
+            enqueue(FsmCommand.ForegroundPackageChanged(pkg))
+        }
+    }
+
+    fun onDisplayGeometryChanged(newBounds: ScreenRect) {
+        if (!newBounds.isValid) return
+        val changed = synchronized(safetyLock) {
+            if (lastDisplayBounds == newBounds) {
+                false
+            } else {
+                lastDisplayBounds = newBounds
+                true
+            }
+        }
+        if (!changed) return
+
+        // Safety-first: synchronously disarm autoclick on any rotation/display resize.
+        autoclickArmed = false
+        executeOnAnalysisReady = false
+        synchronized(safetyLock) { armedTargetPackage = null }
+        moveDispatcher?.emergencyAbort()
+        moveDispatcher?.setArmed(false)
+        cancelAnalysis()
+        enqueue(FsmCommand.DisplayGeometryChanged(newBounds))
+    }
+
+    fun onProjectionStopped() {
+        autoclickArmed = false
+        executeOnAnalysisReady = false
+        synchronized(safetyLock) { armedTargetPackage = null }
+        moveDispatcher?.emergencyAbort()
+        moveDispatcher?.setArmed(false)
+        cancelAnalysis()
+        enqueue(FsmCommand.ProjectionStopped)
+    }
+
+    // ---- Testability entry points ----
+
+    suspend fun processPendingCommands() {
+        if (emergencyAbortFlag.getAndSet(false)) {
+            handleEmergencyAbortCommand()
+        }
+        while (true) {
+            val cmd = commandQueue.poll() ?: break
+            processCommand(cmd)
+        }
+    }
+
+    internal suspend fun stepOnce() {
+        processPendingCommands()
+        stepCurrentState()
+    }
+
+    internal fun isAutoplayLocked(): Boolean = autoplayLocked
+
+    internal fun lastAutoclickedFenForTest(): String? = lastAutoclickedFen
+
+    // ------------------------------------------------------------------
+    // Loop runner
+    // ------------------------------------------------------------------
+
+    private suspend fun runLoopInternal() {
+        appendLog("INFO", "State machine loop starting")
+        loadPersistedStateIfNeeded()
+        ensureEngineStarted()
+        emitTelemetry(force = true)
+
+        try {
+            while (currentCoroutineContext().isActive && !stopRequested.get()) {
+                processPendingCommands()
+                if (stopRequested.get()) break
+                stepCurrentState()
+            }
+        } catch (_: CancellationException) {
+            // Normal cancellation via stopLoop()
+        } finally {
+            withContext(NonCancellable) {
+                clearOverlay()
+                cancelAnalysis()
+                appendLog("INFO", "State machine loop stopped")
+            }
+        }
+    }
+
+    private suspend fun loadPersistedStateIfNeeded() {
+        val repo = preferencesRepository
+        if (prefsLoaded || repo == null) {
+            prefsLoaded = true
+            return
+        }
+        prefsLoaded = true
+        runCatching {
+            if (!configExplicitlyModified) {
+                val persistedCfg = repo.getConfig()
+                applyConfigUpdate(persistedCfg, persist = false)
+            }
+            if (!regionExplicitlyModified && _boardRegion.value == null) {
+                val persistedRegion = repo.getBoardRegion()
+                if (persistedRegion != null && persistedRegion.isValid) {
+                    _boardRegion.value = persistedRegion
+                }
+            }
+        }.onFailure { exc ->
+            appendLog("WARN", "Failed loading persisted preferences: ${exc.message}")
+        }
+    }
+
+    private suspend fun ensureEngineStarted() {
+        val engine = enginePort ?: return
+        if (engine.isRunning) return
+        if (engine.isCrashed) {
+            runCatching { engine.restart() }
+            return
+        }
+        runCatching {
+            engine.start()
+            reportStatus("Engine started: ${engine.engineName}")
+        }.onFailure { exc ->
+            appendLog("ERROR", "Failed to start engine: ${exc.message}")
+            reportStatus("Engine failed to start")
+        }
+    }
+
+    private suspend fun stepCurrentState() {
+        when (currentState) {
+            MachineState.INIT -> handleInit()
+            MachineState.REGION_SELECT -> handleRegionSelect()
+            MachineState.CALIBRATE -> handleCalibrate()
+            MachineState.IDLE -> handleIdle()
+            MachineState.PAUSED -> handlePaused()
+            MachineState.WAITING_OPPONENT -> handleWaitingOpponent()
+            MachineState.DETECTED_MOVE -> handleDetectedMove()
+            MachineState.ANALYZING -> handleAnalyzing()
+            MachineState.SHOWING_OVERLAY -> handleShowingOverlay()
+            MachineState.CLICKING -> handleClicking()
+            MachineState.VERIFYING -> handleVerifying()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Command handling
+    // ------------------------------------------------------------------
+
+    private fun enqueue(cmd: FsmCommand) {
+        commandQueue.offer(cmd)
+        wake()
+    }
+
+    private fun wake() {
+        wakeChannel.trySend(Unit)
+    }
+
+    private suspend fun processCommand(cmd: FsmCommand) {
+        when (cmd) {
+            is FsmCommand.EmergencyAbort -> handleEmergencyAbortCommand()
+            is FsmCommand.TogglePause -> setPausedInternal(!paused)
+            is FsmCommand.SetPaused -> setPausedInternal(cmd.paused)
+            is FsmCommand.SetMode -> applyModeInternal(cmd.mode)
+            is FsmCommand.SetOrientation -> applyOrientationInternal(cmd.orientation)
+            is FsmCommand.SetAutoclickArmed -> applyArmedInternal(cmd.armed)
+            is FsmCommand.AutoDetectBoard -> runAutoDetectBoard(cmd.excludeRects)
+            is FsmCommand.RequestRegionSelect -> enterRegionSelect()
+            is FsmCommand.ApplyManualRegion -> applyManualRegionInternal(cmd.rect)
+            is FsmCommand.Resync -> runResync()
+            is FsmCommand.SetOverlayEnabled -> applyOverlayEnabledInternal(cmd.enabled)
+            is FsmCommand.ToggleOverlay -> applyOverlayEnabledInternal(!overlayEnabled)
+            is FsmCommand.UpdateConfig -> {
+                val updated = cmd.transform(config).sanitized()
+                applyConfigUpdate(updated, persist = true)
+            }
+            is FsmCommand.ForegroundPackageChanged -> handleForegroundPackageInternal(cmd.packageName)
+            is FsmCommand.ForceAppSwitchDisarm -> handleForceAppSwitchDisarm(cmd.packageName)
+            is FsmCommand.DisplayGeometryChanged -> handleDisplayGeometryInternal(cmd.newBounds)
+            is FsmCommand.ProjectionStopped -> handleProjectionStoppedInternal()
+        }
+    }
+
+    private fun handleEmergencyAbortCommand() {
+        autoclickArmed = false
+        executeOnAnalysisReady = false
+        synchronized(safetyLock) { armedTargetPackage = null }
+        moveDispatcher?.emergencyAbort()
+        moveDispatcher?.setArmed(false)
+        cancelAnalysis()
+        clearOverlay()
+        reportStatus("EMERGENCY ABORT — autoclick disarmed")
+        if (currentState in setOf(
+                MachineState.CLICKING,
+                MachineState.VERIFYING,
+                MachineState.ANALYZING,
+                MachineState.SHOWING_OVERLAY,
+            )
+        ) {
+            transitionTo(MachineState.IDLE)
+        }
+        emitTelemetry(force = true)
+    }
+
+    private fun setPausedInternal(shouldPause: Boolean) {
+        paused = shouldPause
+        if (shouldPause) {
+            cancelAnalysis()
+            clearOverlay()
+            reportStatus("Analysis paused")
+            transitionTo(MachineState.PAUSED)
+        } else {
+            reportStatus("Analysis resumed")
+            if (currentState == MachineState.PAUSED) {
+                transitionTo(MachineState.IDLE)
+            }
+        }
+        emitTelemetry(force = true)
+    }
+
+    private suspend fun applyModeInternal(mode: AppMode) {
+        if (mode == config.mode) return
+        config = config.copy(mode = mode).sanitized()
+        _configFlow.value = config
+        persistConfigQuietly(config)
+
+        autoplayLocked = false
+        verifyRetries = 0
+        if (mode == AppMode.OVERLAY) {
+            autoclickArmed = false
+            executeOnAnalysisReady = false
+            synchronized(safetyLock) { armedTargetPackage = null }
+            moveDispatcher?.setArmed(false)
+            if (currentState == MachineState.CLICKING || currentState == MachineState.VERIFYING) {
+                transitionTo(MachineState.IDLE)
+            }
+        } else if (currentState == MachineState.SHOWING_OVERLAY) {
+            clearOverlay()
+        }
+        reportStatus("Mode: ${mode.id}")
+        emitTelemetry(force = true)
+    }
+
+    private suspend fun applyArmedInternal(armed: Boolean) {
+        val prevArmed = autoclickArmed
+        autoclickArmed = armed
+        moveDispatcher?.setArmed(armed)
+        if (!armed) {
+            executeOnAnalysisReady = false
+            synchronized(safetyLock) { armedTargetPackage = null }
+        } else {
+            synchronized(safetyLock) {
+                val fg = latestForegroundPackage
+                armedTargetPackage = if (fg != null && fg != ownPackageName) fg else null
+            }
+        }
+        reportStatus(if (armed) "Autoclick ARMED" else "Autoclick disarmed")
+        emitTelemetry(force = true)
+        if (armed && !prevArmed) {
+            handleArmedMidTurn()
+        }
+    }
+
+    private suspend fun applyOverlayEnabledInternal(enabled: Boolean) {
+        overlayEnabled = enabled
+        config = config.copy(overlayEnabled = enabled).sanitized()
+        _configFlow.value = config
+        persistConfigQuietly(config)
+        overlayController?.updateDisplayConfig(config)
+        if (!enabled) {
+            clearOverlay()
+            if (currentState == MachineState.SHOWING_OVERLAY) {
+                transitionTo(MachineState.IDLE)
+            }
+        }
+        reportStatus(if (enabled) "Overlay enabled" else "Overlay hidden")
+        emitTelemetry(force = true)
+    }
+
+    private suspend fun applyConfigUpdate(newConfig: ChessConfig, persist: Boolean) {
+        val prev = config
+        val sanitized = newConfig.sanitized()
+        config = sanitized
+        _configFlow.value = sanitized
+        overlayEnabled = sanitized.overlayEnabled
+        overlayController?.updateDisplayConfig(sanitized)
+        if (persist) {
+            persistConfigQuietly(sanitized)
+        }
+
+        if (sanitized.mode != prev.mode) {
+            autoplayLocked = false
+            verifyRetries = 0
+            if (sanitized.mode == AppMode.OVERLAY) {
+                autoclickArmed = false
+                executeOnAnalysisReady = false
+                moveDispatcher?.setArmed(false)
+            }
+        }
+        if (sanitized.orientation != prev.orientation) {
+            applyOrientationInternal(sanitized.orientation, persistConfig = false)
+        }
+
+        val engine = enginePort
+        if (engine != null &&
+            (sanitized.threads != prev.threads ||
+                sanitized.hashMb != prev.hashMb ||
+                sanitized.multipv != prev.multipv ||
+                sanitized.skillLevel != prev.skillLevel ||
+                sanitized.showWdl != prev.showWdl)
+        ) {
+            runCatching { engine.applyOptions(sanitized) }
+        }
+        emitTelemetry(force = true)
+    }
+
+    private fun enterRegionSelect() {
+        paused = false
+        autoplayLocked = false
+        verifyRetries = 0
+        pendingPromotionMove = null
+        promoSlotRetries = 0
+        retryPromoSlotOnly = false
+        cancelAnalysis()
+        clearOverlay()
+        transitionTo(MachineState.REGION_SELECT)
+    }
+
+    private suspend fun applyManualRegionInternal(rect: ScreenRect) {
+        paused = false
+        autoplayLocked = false
+        verifyRetries = 0
+        detectionFailures = 0
+        lastAutoclickedFen = null
+        pendingFen = null
+        pendingCount = 0
+        cancelAnalysis()
+        clearOverlay()
+        saveRegionInternal(rect)
+        effectiveTracker?.resetCalibration()
+        frameChangeDetector.reset()
+        overlayController?.flashBoardLocked(rect, 1200L)
+        reportStatus("Board region saved (${rect.width}×${rect.height} px)")
+        transitionTo(MachineState.CALIBRATE)
+        emitTelemetry(force = true)
+    }
+
+    private fun handleForegroundPackageInternal(pkg: String?) {
+        if (pkg == null) return
+        val shouldDisarm: Boolean
+        synchronized(safetyLock) {
+            latestForegroundPackage = pkg
+            if (!autoclickArmed) {
+                shouldDisarm = false
+            } else {
+                val target = armedTargetPackage
+                if (target == null) {
+                    if (pkg != ownPackageName) {
+                        armedTargetPackage = pkg
+                    }
+                    shouldDisarm = false
+                } else {
+                    shouldDisarm = (pkg != target)
+                    if (shouldDisarm) {
+                        armedTargetPackage = null
+                    }
+                }
+            }
+        }
+        if (shouldDisarm) {
+            handleForceAppSwitchDisarm(pkg)
+        }
+    }
+
+    private fun handleForceAppSwitchDisarm(pkg: String) {
+        autoclickArmed = false
+        executeOnAnalysisReady = false
+        synchronized(safetyLock) { armedTargetPackage = null }
+        moveDispatcher?.emergencyAbort()
+        moveDispatcher?.setArmed(false)
+        reportStatus("App switched ($pkg) — autoclick disarmed")
+        if (currentState == MachineState.CLICKING || currentState == MachineState.VERIFYING) {
+            transitionTo(MachineState.IDLE)
+        }
+        emitTelemetry(force = true)
+    }
+
+    private fun handleDisplayGeometryInternal(newBounds: ScreenRect) {
+        autoclickArmed = false
+        executeOnAnalysisReady = false
+        synchronized(safetyLock) { armedTargetPackage = null }
+        moveDispatcher?.emergencyAbort()
+        moveDispatcher?.setArmed(false)
+        cancelAnalysis()
+        clearOverlay()
+        frameChangeDetector.reset()
+        effectiveTracker?.resetCalibration()
+        pendingFen = null
+        pendingCount = 0
+
+        val region = _boardRegion.value
+        val outOfBounds = region != null && (region.right > newBounds.right || region.bottom > newBounds.bottom)
+        if (outOfBounds) {
+            paused = true
+            reportStatus("Display rotated — autoclick disarmed; re-select board region")
+            overlayController?.setWarning("Display rotated — re-select region", null)
+            transitionTo(MachineState.PAUSED)
+        } else {
+            reportStatus("Display geometry changed — autoclick disarmed")
+            if (region != null && currentState != MachineState.PAUSED && currentState != MachineState.REGION_SELECT) {
+                transitionTo(MachineState.CALIBRATE)
+            }
+        }
+        emitTelemetry(force = true)
+    }
+
+    private fun handleProjectionStoppedInternal() {
+        autoclickArmed = false
+        executeOnAnalysisReady = false
+        synchronized(safetyLock) { armedTargetPackage = null }
+        moveDispatcher?.emergencyAbort()
+        moveDispatcher?.setArmed(false)
+        cancelAnalysis()
+        clearOverlay()
+        paused = true
+        reportStatus("Screen capture stopped — grant Screen Capture permission to resume")
+        overlayController?.setWarning("Screen capture stopped — re-grant permission", _boardRegion.value)
+        transitionTo(MachineState.PAUSED)
+        emitTelemetry(force = true)
+    }
+
+    // ------------------------------------------------------------------
+    // State handlers
+    // ------------------------------------------------------------------
+
+    private fun handleInit() {
+        val region = _boardRegion.value
+        if (region != null && region.isValid) {
+            appendLog("INFO", "State INIT -> CALIBRATE with region=$region")
+            transitionTo(MachineState.CALIBRATE)
+        } else {
+            appendLog("INFO", "State INIT -> REGION_SELECT (no region)")
+            transitionTo(MachineState.REGION_SELECT)
+        }
+    }
+
+    private suspend fun handlePaused() {
+        emitTelemetry()
+        sleepInterruptible(PAUSED_POLL_MS)
+    }
+
+    private suspend fun handleRegionSelect() {
+        appendLog("INFO", "State: REGION_SELECT")
+        val wasOverlayVisible = overlayVisible
+        if (wasOverlayVisible) {
+            overlayController?.setOverlayVisible(false)
+        }
+
+        val selected = try {
+            regionSelector?.selectRegion()
+        } finally {
+            if (wasOverlayVisible && currentState == MachineState.REGION_SELECT) {
+                overlayController?.setOverlayVisible(true)
+            }
+        }
+
+        if (currentState != MachineState.REGION_SELECT) {
+            return
+        }
+
+        if (selected == null || !selected.isValid) {
+            appendLog("INFO", "Region selection cancelled or unavailable")
+            if (_boardRegion.value == null) {
+                sleepInterruptible(1000L)
+            } else {
+                transitionTo(MachineState.IDLE)
+            }
+            return
+        }
+
+        val refined = maybeRefineManualRegion(selected)
+        saveRegionInternal(refined)
+        detectionFailures = 0
+        lastAutoclickedFen = null
+        effectiveTracker?.resetCalibration()
+        frameChangeDetector.reset()
+        overlayController?.flashBoardLocked(refined, 1200L)
+        reportStatus("Board region saved (${refined.width}×${refined.height} px)")
+        transitionTo(MachineState.CALIBRATE)
+    }
+
+    private suspend fun maybeRefineManualRegion(rect: ScreenRect): ScreenRect {
+        val locator = yoloLocator ?: return rect
+        if (!locator.isAvailable()) return rect
+        val frame = frameSource?.acquireLatestFrame() ?: return rect
+        return frame.use { f ->
+            runCatching {
+                locator.refineManualRegion(
+                    rgba = f.buffer,
+                    imgWidth = f.width,
+                    imgHeight = f.height,
+                    rowStride = f.rowStride,
+                    pixelStride = f.pixelStride,
+                    physRect = rect,
+                    reader = boardReader,
+                    sourceIsBgr = f.isBgr,
+                )
+            }.getOrDefault(rect)
+        }
+    }
+
+    private suspend fun runAutoDetectBoard(excludeRects: List<ScreenRect>) {
+        appendLog("INFO", "Running automatic board detection...")
+        reportStatus("Auto-detecting chessboard...")
+
+        val frame = captureCleanFrame(allowTempHide = true)
+        if (frame == null) {
+            reportStatus("Auto-detect failed (capture unavailable)")
+            emitTelemetry(force = true)
+            return
+        }
+
+        val locator = yoloLocator
+        if (locator == null || !locator.isAvailable()) {
+            frame.close()
+            reportStatus("Auto-detect unavailable — try Select Region")
+            emitTelemetry(force = true)
+            return
+        }
+
+        val detected = frame.use { f ->
+            runCatching {
+                locator.locateBoard(
+                    rgba = f.buffer,
+                    imgWidth = f.width,
+                    imgHeight = f.height,
+                    rowStride = f.rowStride,
+                    pixelStride = f.pixelStride,
+                    excludeRects = excludeRects,
+                    reader = boardReader,
+                    sourceIsBgr = f.isBgr,
+                )
+            }.onFailure { exc ->
+                appendLog("ERROR", "Auto-detect locateBoard error: ${exc.message}")
+            }.getOrNull()
+        }
+
+        if (detected == null || !detected.rect.isValid) {
+            appendLog("WARN", "Auto-detect could not locate a chessboard on screen")
+            reportStatus("No chessboard detected — try Select Region")
+            emitTelemetry(force = true)
+            return
+        }
+
+        val physRect = detected.rect
+        saveRegionInternal(physRect)
+        reportStatus("Detected board (${physRect.width}×${physRect.height} px)")
+        overlayController?.flashBoardLocked(physRect, 1400L)
+
+        detectionFailures = 0
+        autoplayLocked = false
+        lastAutoclickedFen = null
+        pendingFen = null
+        pendingCount = 0
+        effectiveTracker?.resetCalibration()
+        frameChangeDetector.reset()
+        cancelAnalysis()
+        clearOverlay()
+        transitionTo(MachineState.CALIBRATE)
+        emitTelemetry(force = true)
+    }
+
+    private suspend fun runResync() {
+        paused = false
+        autoplayLocked = false
+        verifyRetries = 0
+        lowConfWarningActive = false
+        lastAutoclickedFen = null
+        executeOnAnalysisReady = false
+        pendingPromotionMove = null
+        promoSlotRetries = 0
+        retryPromoSlotOnly = false
+        pendingFen = null
+        pendingCount = 0
+        frameChangeDetector.reset()
+        cancelAnalysis()
+        clearOverlay()
+
+        val region = _boardRegion.value
+        overlayController?.setWarning(null, region)
+
+        if (region == null || !region.isValid) {
+            reportStatus("No region set — select board region")
+            transitionTo(MachineState.REGION_SELECT)
+            return
+        }
+
+        val tracker = effectiveTracker
+        if (tracker != null && tracker.calibrated) {
+            val frame = captureCleanFrame(allowTempHide = false)
+            val detectedFen = frame?.use { f -> tracker.detect(f, region) }
+                ?: tracker.lastFen
+                ?: lastStableFen
+            if (detectedFen != null) {
+                lastStableFen = detectedFen
+                reportStatus("Resync successful — tracking resumed")
+                emitTelemetry(force = true)
+                if (!checkGameOver(detectedFen) && fenTurn(detectedFen) == ourColor) {
+                    transitionTo(MachineState.DETECTED_MOVE)
+                } else {
+                    transitionTo(MachineState.IDLE)
+                }
+                return
+            }
+        }
+
+        detectionFailures = 0
+        reportStatus("Resyncing calibration in selected region...")
+        emitTelemetry(force = true)
+        transitionTo(MachineState.CALIBRATE)
+    }
+
+    private suspend fun handleCalibrate() {
+        val region = _boardRegion.value
+        if (region == null || !region.isValid) {
+            transitionTo(MachineState.REGION_SELECT)
+            return
+        }
+        val tracker = effectiveTracker
+        if (detectionFailures == 0) {
+            tracker?.resetCalibration()
+        }
+
+        val frame = captureCleanFrame(allowTempHide = overlayVisible)
+        if (frame == null) {
+            handleCalibrateFailure()
+            return
+        }
+
+        val fen = frame.use { f ->
+            recordFpsTick()
+            val detected = tracker?.detect(f, region)
+            if (detected != null) {
+                frameChangeDetector.evaluate(
+                    rgba = f.buffer,
+                    imgWidth = f.width,
+                    imgHeight = f.height,
+                    rowStride = f.rowStride,
+                    pixelStride = f.pixelStride,
+                    boardRect = region,
+                    sourceIsBgr = f.isBgr,
+                )
+            }
+            detected
+        }
+
+        if (fen != null) {
+            appendLog("INFO", "Calibration detected: $fen")
+            lastStableFen = fen
+            lastBaseFen = fen
+            detectionFailures = 0
+
+            if (config.orientation == BoardOrientation.AUTO && tracker != null) {
+                val detOrient = tracker.resolvedOrientation
+                if (detOrient == BoardOrientation.WHITE_BOTTOM || detOrient == BoardOrientation.BLACK_BOTTOM) {
+                    updateResolvedOrientation(detOrient)
+                }
+            }
+
+            val isOver = checkGameOver(fen)
+            reportStatus("Calibration successful")
+            emitTelemetry(force = true)
+            if (!isOver && fenTurn(fen) == ourColor) {
+                transitionTo(MachineState.DETECTED_MOVE)
+            } else {
+                transitionTo(MachineState.IDLE)
+            }
+        } else {
+            handleCalibrateFailure()
+        }
+    }
+
+    private suspend fun handleCalibrateFailure() {
+        detectionFailures++
+        if (detectionFailures == 3) {
+            reportStatus("No chessboard detected in selected region — click Select Region or Auto-Detect")
+        } else if (detectionFailures >= CALIBRATE_MAX_FAILURES) {
+            detectionFailures = 0
+            if (_boardRegion.value == null) {
+                reportStatus("Calibration failed")
+                transitionTo(MachineState.REGION_SELECT)
+                return
+            }
+            reportStatus("Waiting for game start in selected region — select region or auto-detect if board moved")
+        }
+        sleepInterruptible(1000L)
+    }
+
+    private suspend fun handleIdle() {
+        val tracker = effectiveTracker
+        val region = _boardRegion.value
+        val pollMs = computePollIntervalMs()
+        if (tracker == null || region == null || !region.isValid) {
+            sleepInterruptible(pollMs)
+            return
+        }
+
+        val overlay = overlayController
+        val maskCheckRequired = overlayVisible &&
+            overlay != null &&
+            overlay.flagSecureMode.value != FlagSecureMode.PASS_THROUGH
+
+        val fen: String? = if (maskCheckRequired) {
+            val rawFrame = frameSource?.acquireLatestFrame()
+            if (rawFrame == null) {
+                emitTelemetry()
+                sleepInterruptible(pollMs)
+                return
+            }
+            val now = monotonicNowMs()
+            val strokes = overlay!!.currentOcclusionStrokes(region)
+            val eval = rawFrame.use { f ->
+                recordFpsTick()
+                val mask = frameChangeDetector.buildSampleMask(
+                    imgWidth = f.width,
+                    imgHeight = f.height,
+                    boardRect = region,
+                    occlusionStrokes = strokes,
+                )
+                frameChangeDetector.evaluate(
+                    rgba = f.buffer,
+                    imgWidth = f.width,
+                    imgHeight = f.height,
+                    rowStride = f.rowStride,
+                    pixelStride = f.pixelStride,
+                    boardRect = region,
+                    sampleMask = mask,
+                    sourceIsBgr = f.isBgr,
+                )
+            }
+            val needDetect = eval.decision == FrameChangeDecision.CHANGED ||
+                eval.decision == FrameChangeDecision.FIRST_FRAME ||
+                pendingCount > 0 ||
+                detectionFailures > 0 ||
+                lastStableFen == null ||
+                (eval.needsPeriodicPeek && (now - lastIdlePeekAtMs) >= PERIODIC_PEEK_INTERVAL_MS)
+            if (!needDetect) {
+                emitTelemetry()
+                sleepInterruptible(pollMs)
+                return
+            }
+            lastIdlePeekAtMs = now
+            val cleanFrame = captureCleanFrame(allowTempHide = true)
+            if (cleanFrame == null) {
+                emitTelemetry()
+                sleepInterruptible(pollMs)
+                return
+            }
+            cleanFrame.use { cf -> tracker.detect(cf, region) }
+        } else {
+            val frame = captureCleanFrame(allowTempHide = false)
+            if (frame == null) {
+                emitTelemetry()
+                sleepInterruptible(pollMs)
+                return
+            }
+            frame.use { f ->
+                recordFpsTick()
+                val shouldGate = gateIdleOnFrameChange &&
+                    pendingCount == 0 &&
+                    lastStableFen != null &&
+                    detectionFailures == 0
+                if (shouldGate) {
+                    val eval = frameChangeDetector.evaluate(
+                        rgba = f.buffer,
+                        imgWidth = f.width,
+                        imgHeight = f.height,
+                        rowStride = f.rowStride,
+                        pixelStride = f.pixelStride,
+                        boardRect = region,
+                        sourceIsBgr = f.isBgr,
+                    )
+                    if (eval.decision == FrameChangeDecision.UNCHANGED || eval.decision == FrameChangeDecision.SETTLING) {
+                        emitTelemetry()
+                        sleepInterruptible(pollMs)
+                        return
+                    }
+                }
+                tracker.detect(f, region)
+            }
+        }
+
+        if (fen == null) {
+            pendingCount = 0
+            pendingFen = null
+            detectionFailures++
+            if (detectionFailures >= maxDetectionFailures) {
+                detectionFailures = 0
+                appendLog("WARN", "Detection failing for $maxDetectionFailures polls; board may be occluded")
+                if (overlayEnabled) {
+                    overlayController?.setWarning("Board tracking lost — verify region", region)
+                    lowConfWarningActive = true
+                }
+            }
+            emitTelemetry()
+            sleepInterruptible(pollMs)
+            return
+        }
+
+        detectionFailures = 0
+
+        if (tracker.calibrated) {
+            val conf = tracker.lastConfidence
+            if (conf < config.confidenceThreshold) {
+                pendingCount = 0
+                pendingFen = null
+                if (!lowConfWarningActive && overlayEnabled) {
+                    overlayController?.setWarning(
+                        "Low vision confidence (${(conf * 100).toInt()}%)",
+                        region,
+                    )
+                    lowConfWarningActive = true
+                }
+                emitTelemetry()
+                sleepInterruptible(pollMs)
+                return
+            } else if (lowConfWarningActive) {
+                lowConfWarningActive = false
+                overlayController?.setWarning(null, region)
+            }
+        }
+
+        if (checkGameOver(fen)) {
+            pendingCount = 0
+            pendingFen = null
+            emitTelemetry()
+            sleepInterruptible(pollMs)
+            return
+        }
+
+        if (config.orientation == BoardOrientation.AUTO) {
+            val detOrient = tracker.resolvedOrientation
+            if ((detOrient == BoardOrientation.WHITE_BOTTOM || detOrient == BoardOrientation.BLACK_BOTTOM) &&
+                detOrient != resolvedOrientation
+            ) {
+                updateResolvedOrientation(detOrient)
+            }
+        }
+
+        // Stability gate (consecutive identical FEN frames >= stabilityFrames)
+        if (fen == pendingFen) {
+            pendingCount++
+        } else {
+            pendingFen = fen
+            pendingCount = 1
+        }
+
+        if (pendingCount >= config.stabilityFrames) {
+            pendingCount = 0
+            pendingFen = null
+            if (fen != lastStableFen) {
+                appendLog("INFO", "Stable position change: $fen")
+                lastAutoclickedFen = null
+                emitTelemetry(force = true)
+                transitionTo(MachineState.WAITING_OPPONENT)
+                return
+            }
+        }
+
+        emitTelemetry()
+        sleepInterruptible(pollMs)
+    }
+
+    private fun handleWaitingOpponent() {
+        val fen = effectiveTracker?.lastFen
+        if (fen == null) {
+            transitionTo(MachineState.IDLE)
+            return
+        }
+        val turn = fenTurn(fen)
+        if (turn == null) {
+            appendLog("WARN", "Invalid FEN in WAITING_OPPONENT: $fen")
+            transitionTo(MachineState.IDLE)
+            return
+        }
+        if (turn == ourColor) {
+            appendLog("INFO", "Our turn (side=$turn) – opponent moved")
+            transitionTo(MachineState.DETECTED_MOVE)
+        } else {
+            lastStableFen = fen
+            transitionTo(MachineState.IDLE)
+        }
+    }
+
+    private fun handleDetectedMove() {
+        appendLog("INFO", "State: DETECTED_MOVE")
+        val fen = effectiveTracker?.lastFen
+        if (fen == null) {
+            transitionTo(MachineState.IDLE)
+            return
+        }
+        if (checkGameOver(fen)) {
+            transitionTo(MachineState.IDLE)
+            return
+        }
+
+        effectiveTracker?.setExpectedPromotion(null)
+
+        if (lastBaseFen != null && !fensMatch(fen, lastBaseFen!!)) {
+            lastAutoclickedFen = null
+        }
+        lastBaseFen = fen
+        lastStableFen = fen
+        expectedFen = null
+        pendingPromotionMove = null
+        promoSlotRetries = 0
+        retryPromoSlotOnly = false
+        emitTelemetry(force = true)
+
+        delayStartMs = monotonicNowMs()
+        startAnalysis(fen)
+        transitionTo(MachineState.ANALYZING)
+    }
+
+    private suspend fun handleAnalyzing() {
+        var premoveCounter = 0
+
+        while (!stopRequested.get()) {
+            processPendingCommands()
+            if (currentState != MachineState.ANALYZING) {
+                return
+            }
+
+            premoveCounter++
+            if (premoveCounter >= 5) {
+                premoveCounter = 0
+                if (detectPositionChangeDuringAnalysis()) {
+                    appendLog("INFO", "Premove detected during analysis – cancelling")
+                    cancelAnalysis()
+                    transitionTo(MachineState.IDLE)
+                    return
+                }
+            }
+
+            val latestFen = effectiveTracker?.lastFen
+            if (latestFen != null && checkGameOver(latestFen)) {
+                appendLog("INFO", "Game over during analysis")
+                cancelAnalysis()
+                transitionTo(MachineState.IDLE)
+                return
+            }
+
+            if (!analysisDone) {
+                val budgetMs = thermalGovernor?.budgetFor(config)?.analysisTimeMs ?: config.analysisTimeMs
+                val timeoutMs = budgetMs * 3L + 10_000L
+                if (monotonicNowMs() - analysisStartedAtMs > timeoutMs) {
+                    appendLog("ERROR", "Engine analysis timed out (${timeoutMs}ms) – abandoning")
+                    cancelAnalysis()
+                    reportStatus("Engine timed out")
+                    transitionTo(MachineState.IDLE)
+                    return
+                }
+            }
+
+            val delayTargetMs = (config.delaySeconds * 1000.0f).toLong().coerceAtLeast(0L)
+            val delayOk = (monotonicNowMs() - delayStartMs) >= delayTargetMs
+            if (analysisDone && delayOk) {
+                break
+            }
+
+            sleepInterruptible(ANALYZING_POLL_MS)
+        }
+
+        if (stopRequested.get() || currentState != MachineState.ANALYZING) {
+            return
+        }
+
+        if (!boardMatchesBase()) {
+            appendLog("INFO", "Position changed during analysis window – discarding stale result")
+            cancelAnalysis()
+            transitionTo(MachineState.IDLE)
+            return
+        }
+
+        val bestMove = analysisMove
+        val baseFen = lastBaseFen
+        if (bestMove == null || baseFen == null) {
+            appendLog("WARN", "Engine returned no move – going idle")
+            transitionTo(MachineState.IDLE)
+            return
+        }
+
+        val board = ChessBoard.fromFenOrNull(baseFen)
+        if (board == null) {
+            appendLog("WARN", "Invalid base FEN in ANALYZING: $baseFen")
+            transitionTo(MachineState.IDLE)
+            return
+        }
+
+        val legalMoves = board.legalMoves()
+        val parsedMove = legalMoves.firstOrNull { it.toUci() == bestMove }
+        if (parsedMove == null) {
+            appendLog("WARN", "Engine produced illegal move $bestMove for $baseFen")
+            transitionTo(MachineState.IDLE)
+            return
+        }
+
+        val legalUcis = legalMoves.mapTo(HashSet(legalMoves.size)) { it.toUci() }
+        val filteredResult = analysisResult?.let { res ->
+            res.copy(lines = res.lines.filter { it.move in legalUcis })
+        }
+        analysisResult = filteredResult
+        lastAnalysisResult = filteredResult
+
+        board.push(parsedMove)
+        expectedFen = board.fen()
+
+        lastBestMoveUci = bestMove
+        reportStatus("Analysis complete")
+        emitTelemetry(force = true)
+
+        val shouldClick = (config.mode == AppMode.AUTOCLICK) || executeOnAnalysisReady
+        executeOnAnalysisReady = false
+
+        when {
+            !shouldClick -> {
+                transitionTo(MachineState.SHOWING_OVERLAY)
+            }
+            autoplayLocked -> {
+                appendLog("WARN", "Autoplay paused (previous verification failed) — resync to re-enable")
+                reportStatus("Autoplay paused — resync to re-enable")
+                transitionTo(MachineState.IDLE)
+            }
+            !autoclickArmed -> {
+                appendLog("WARN", "Autoclick is disarmed — showing overlay/idle instead of clicking")
+                reportStatus("Autoclick disarmed — arm autoclick to execute moves")
+                if (overlayEnabled && overlayController != null) {
+                    transitionTo(MachineState.SHOWING_OVERLAY)
+                } else {
+                    transitionTo(MachineState.IDLE)
+                }
+            }
+            lastAutoclickedFen != null && fensMatch(baseFen, lastAutoclickedFen!!) -> {
+                appendLog("INFO", "Skipping duplicate autoclick for already-played position")
+                transitionTo(MachineState.IDLE)
+            }
+            else -> {
+                if (bestMove.length > 4) {
+                    effectiveTracker?.setExpectedPromotion(bestMove[4])
+                }
+                transitionTo(MachineState.CLICKING)
+            }
+        }
+    }
+
+    private suspend fun handleShowingOverlay() {
+        appendLog("INFO", "State: SHOWING_OVERLAY")
+        val overlay = overlayController
+        if (overlay == null) {
+            appendLog("INFO", "Headless mode – no overlay controller; returning to IDLE")
+            transitionTo(MachineState.IDLE)
+            return
+        }
+        if (!overlayEnabled) {
+            transitionTo(MachineState.IDLE)
+            return
+        }
+
+        val move = analysisMove
+        val region = _boardRegion.value
+        if (move == null || move.length < 4 || region == null || !region.isValid) {
+            transitionTo(MachineState.IDLE)
+            return
+        }
+
+        val fromSq = move.substring(0, 2)
+        val toSq = move.substring(2, 4)
+
+        overlay.showBestMove(fromSq, toSq, region, analysisResult, resolvedOrientation)
+        overlay.setOverlayVisible(true)
+        overlayVisible = true
+        lastBestMoveUci = move
+        emitTelemetry(force = true)
+
+        val dismissMs = (config.dismissSeconds * 1000.0f).toLong().coerceAtLeast(100L)
+        val shownAtMs = monotonicNowMs()
+        var lastPeekAtMs = shownAtMs
+        val pollMs = computePollIntervalMs().coerceAtMost(250L)
+
+        while (!stopRequested.get()) {
+            processPendingCommands()
+            if (currentState != MachineState.SHOWING_OVERLAY) {
+                return
+            }
+
+            val now = monotonicNowMs()
+            if (now - shownAtMs >= dismissMs) {
+                break
+            }
+
+            // Mask-aware zero-idle-strobing monitoring during SHOWING_OVERLAY
+            val frame = frameSource?.acquireLatestFrame()
+            if (frame != null) {
+                val strokes = overlay.currentOcclusionStrokes(region)
+                val eval = frame.use { f ->
+                    val mask = frameChangeDetector.buildSampleMask(
+                        imgWidth = f.width,
+                        imgHeight = f.height,
+                        boardRect = region,
+                        occlusionStrokes = strokes,
+                    )
+                    frameChangeDetector.evaluate(
+                        rgba = f.buffer,
+                        imgWidth = f.width,
+                        imgHeight = f.height,
+                        rowStride = f.rowStride,
+                        pixelStride = f.pixelStride,
+                        boardRect = region,
+                        sampleMask = mask,
+                        sourceIsBgr = f.isBgr,
+                    )
+                }
+
+                val changedTileTriggered = eval.decision == FrameChangeDecision.CHANGED
+                val fallbackPeekTriggered = eval.needsPeriodicPeek &&
+                    (now - lastPeekAtMs >= PERIODIC_PEEK_INTERVAL_MS)
+
+                if (changedTileTriggered || fallbackPeekTriggered) {
+                    lastPeekAtMs = now
+                    val cleanFrame = captureCleanFrame(allowTempHide = true)
+                    val newFen = cleanFrame?.use { cf -> effectiveTracker?.detect(cf, region) }
+                    if (newFen != null && newFen != lastStableFen) {
+                        appendLog("INFO", "Board changed while overlay visible ($newFen) — dismissing overlay")
+                        pendingFen = newFen
+                        pendingCount = 1
+                        clearOverlay()
+                        if (config.stabilityFrames <= 1) {
+                            pendingCount = 0
+                            pendingFen = null
+                            lastAutoclickedFen = null
+                            transitionTo(MachineState.WAITING_OPPONENT)
+                        } else {
+                            transitionTo(MachineState.IDLE)
+                        }
+                        return
+                    }
+                }
+            }
+
+            val remaining = dismissMs - (monotonicNowMs() - shownAtMs)
+            if (remaining <= 0L) break
+            sleepInterruptible(minOf(pollMs, remaining))
+        }
+
+        clearOverlay()
+        transitionTo(MachineState.IDLE)
+    }
+
+    private suspend fun handleClicking() {
+        appendLog("INFO", "State: CLICKING")
+        if (!autoclickArmed) {
+            reportStatus("Autoclick disarmed")
+            transitionTo(MachineState.IDLE)
+            return
+        }
+
+        val dispatcher = moveDispatcher
+        val region = _boardRegion.value
+        val move = analysisMove
+        if (dispatcher == null || region == null || !region.isValid || move == null || move.length < 4) {
+            transitionTo(MachineState.IDLE)
+            return
+        }
+
+        val fromSq = move.substring(0, 2)
+        val toSq = move.substring(2, 4)
+        val promotion: Char? = if (move.length > 4) move[4] else null
+        pendingPromotionMove = if (promotion != null) move else null
+        val profileOverride = dispatcher.inferredAppProfile.value ?: config.promotionProfile
+
+        // Slot-only promotion retry (never re-drag fromSq -> toSq while picker scrim is open)
+        if (retryPromoSlotOnly && promotion != null) {
+            retryPromoSlotOnly = false
+            val okSlot = dispatcher.clickPromotionSlot(
+                toSq = toSq,
+                promotion = promotion,
+                frameSource = frameSource,
+                reader = boardReader,
+                preBoardFen = lastBaseFen,
+                region = region,
+                orientation = resolvedOrientation,
+                config = config,
+                profileOverride = profileOverride,
+            )
+            if (okSlot) {
+                reportStatus("Retried promotion slot: $move")
+                transitionTo(MachineState.VERIFYING)
+                return
+            }
+            appendLog("WARN", "Promotion slot retry failed for $move")
+            autoplayLocked = true
+            pendingPromotionMove = null
+            reportStatus("AUTOPLAY PAUSED: promotion picker unresolved — check the board and resync")
+            transitionTo(MachineState.IDLE)
+            return
+        }
+
+        // Pre-retry verification check to avoid double-clicking a move that actually landed
+        if (verifyRetries > 0 && effectiveTracker != null) {
+            val frame = captureCleanFrame(allowTempHide = overlayVisible)
+            if (frame != null) {
+                if (promotion != null) {
+                    val detFen = frame.use { f -> effectiveTracker.detect(f, region) }
+                    if (detFen != null && (
+                            (expectedFen != null && fensMatch(detFen, expectedFen!!)) ||
+                                isCompletedPromotionFen(lastBaseFen, fromSq, toSq, detFen)
+                            )
+                    ) {
+                        appendLog("INFO", "Promotion $move already completed on board — skipping retry click")
+                        verifySuccess(detFen)
+                        return
+                    }
+                } else {
+                    val played = frame.use { f -> effectiveTracker.isMovePlayed(f, region, fromSq, toSq) }
+                    if (played) {
+                        appendLog("WARN", "Move $move already played on board (false negative) — skipping retry")
+                        verifySuccess(effectiveTracker.lastFen ?: lastStableFen)
+                        return
+                    }
+                }
+            }
+        }
+
+        // On Tap-Tap retry failure for non-promotion moves, switch 1st retry to Drag fallback
+        val dispatchConfig = if (verifyRetries > 0 && promotion == null && config.gestureStyle == GestureStyle.TAP_TAP) {
+            config.copy(gestureStyle = GestureStyle.DRAG)
+        } else {
+            config
+        }
+
+        val result = dispatcher.executeMove(
+            fromSq = fromSq,
+            toSq = toSq,
+            promotion = promotion,
+            frameSource = frameSource,
+            reader = boardReader,
+            preBoardFen = lastBaseFen,
+            region = region,
+            orientation = resolvedOrientation,
+            config = dispatchConfig,
+            profileOverride = profileOverride,
+        )
+
+        when (result.status) {
+            MoveDispatchStatus.LANDED_OR_CLICKED -> {
+                reportStatus("Move executed: $move")
+                transitionTo(MachineState.VERIFYING)
+            }
+            MoveDispatchStatus.ABORTED_OR_DISARMED -> {
+                autoclickArmed = false
+                emitTelemetry(force = true)
+                transitionTo(MachineState.IDLE)
+            }
+            MoveDispatchStatus.PROMOTION_UNRESOLVED -> {
+                appendLog("WARN", "Promotion picker unresolved during click ($move) — inspecting board in VERIFYING")
+                transitionTo(MachineState.VERIFYING)
+            }
+            MoveDispatchStatus.FAILED -> {
+                if (!dispatcher.armed.value) {
+                    autoclickArmed = false
+                    emitTelemetry(force = true)
+                    transitionTo(MachineState.IDLE)
+                    return
+                }
+                appendLog("ERROR", "Move execution failed for $move")
+                if (incVerifyRetries()) {
+                    sleepInterruptible(500L)
+                } else {
+                    autoplayLocked = true
+                    pendingPromotionMove = null
+                    reportStatus("AUTOPLAY PAUSED: move dispatch failed — check the board and resync")
+                    transitionTo(MachineState.IDLE)
+                }
+            }
+        }
+    }
+
+    private suspend fun handleVerifying() {
+        appendLog("INFO", "State: VERIFYING")
+        reportStatus("Verifying move...")
+
+        val move = analysisMove
+        val fromSq = move?.takeIf { it.length >= 4 }?.substring(0, 2)
+        val toSq = move?.takeIf { it.length >= 4 }?.substring(2, 4)
+        val promoPending = (pendingPromotionMove?.length ?: 0) > 4
+        val region = _boardRegion.value
+
+        val deadlineMs = monotonicNowMs() + verifyTimeoutMs
+        var sawCapture = false
+        var sawFen = false
+
+        while (!stopRequested.get()) {
+            processPendingCommands()
+            if (currentState != MachineState.VERIFYING) {
+                return
+            }
+
+            val frame = if (region != null && region.isValid) {
+                captureCleanFrame(allowTempHide = overlayVisible)
+            } else {
+                null
+            }
+
+            if (frame != null) {
+                sawCapture = true
+                val (fen, movePlayedOcc) = frame.use { f ->
+                    val detFen = effectiveTracker?.detect(f, region!!)
+                    val occ = if (detFen == null && !promoPending && fromSq != null && toSq != null) {
+                        effectiveTracker?.isMovePlayed(f, region!!, fromSq, toSq) == true
+                    } else {
+                        false
+                    }
+                    detFen to occ
+                }
+
+                if (fen != null) {
+                    sawFen = true
+                    if (expectedFen != null && fensMatch(fen, expectedFen!!)) {
+                        appendLog("INFO", "Move verified successfully")
+                        verifySuccess(fen)
+                        return
+                    }
+                    if (promoPending && fromSq != null && toSq != null &&
+                        isCompletedPromotionFen(lastBaseFen, fromSq, toSq, fen)
+                    ) {
+                        appendLog("INFO", "Auto-Queen / completed promotion verified — adopting real FEN")
+                        verifySuccess(fen)
+                        return
+                    }
+                    if (move != null && lastBaseFen != null &&
+                        isTwoPlyCompletedWithOurMove(lastBaseFen!!, move, fen)
+                    ) {
+                        appendLog("INFO", "Our move + immediate opponent premove verified ($move)")
+                        verifySuccess(fen)
+                        return
+                    }
+                    if (!promoPending && fromSq != null && toSq != null &&
+                        captureCleanCheckMovePlayed(region!!, fromSq, toSq)
+                    ) {
+                        appendLog("WARN", "Verification FEN mismatch, but occupancy confirms move landed")
+                        verifySuccess(effectiveTracker?.lastFen ?: lastStableFen)
+                        return
+                    }
+                } else if (movePlayedOcc) {
+                    appendLog("WARN", "Verification FEN null, but occupancy confirms non-promotion move landed")
+                    verifySuccess(effectiveTracker?.lastFen ?: lastStableFen)
+                    return
+                }
+            }
+
+            val rem = deadlineMs - monotonicNowMs()
+            if (rem <= 0L) break
+            sleepInterruptible(minOf(verifyPollIntervalMs, rem))
+        }
+
+        if (!sawCapture) {
+            appendLog("WARN", "Verification capture failed")
+            verifyRetries = 0
+            pendingPromotionMove = null
+            promoSlotRetries = 0
+            retryPromoSlotOnly = false
+            transitionTo(MachineState.IDLE)
+            return
+        }
+
+        if (!sawFen) {
+            if (promoPending) {
+                if (promoSlotRetries < 1 && moveDispatcher != null) {
+                    promoSlotRetries++
+                    retryPromoSlotOnly = true
+                    appendLog("WARN", "Promotion picker still occluding board — retrying promotion slot only")
+                    reportStatus("Retrying promotion slot click...")
+                    transitionTo(MachineState.CLICKING)
+                    return
+                }
+                appendLog("ERROR", "Promotion picker unresolved after slot retry — pausing autoplay until resync")
+                reportStatus("AUTOPLAY PAUSED: promotion picker unresolved — check the board and resync")
+                autoplayLocked = true
+                verifyRetries = 0
+                pendingPromotionMove = null
+                promoSlotRetries = 0
+                retryPromoSlotOnly = false
+                effectiveTracker?.setExpectedPromotion(null)
+                transitionTo(MachineState.IDLE)
+                return
+            }
+
+            appendLog("WARN", "Verification detection returned null")
+            verifyRetries = 0
+            transitionTo(MachineState.IDLE)
+            return
+        }
+
+        appendLog("WARN", "Move verification mismatch – expected: $expectedFen")
+        reportStatus("Verification failed")
+        if (incVerifyRetries()) {
+            transitionTo(MachineState.CLICKING)
+            return
+        }
+
+        appendLog("ERROR", "Move verification failed after ${maxVerifyRetries + 1} attempts — autoplay paused")
+        reportStatus("AUTOPLAY PAUSED: verification failed — check the board and resync")
+        autoplayLocked = true
+        pendingPromotionMove = null
+        promoSlotRetries = 0
+        retryPromoSlotOnly = false
+        effectiveTracker?.setExpectedPromotion(null)
+        transitionTo(MachineState.IDLE)
+    }
+
+    private suspend fun captureCleanCheckMovePlayed(
+        region: ScreenRect,
+        fromSq: String,
+        toSq: String,
+    ): Boolean {
+        val tracker = effectiveTracker ?: return false
+        val frame = captureCleanFrame(allowTempHide = overlayVisible) ?: return false
+        return frame.use { f -> tracker.isMovePlayed(f, region, fromSq, toSq) }
+    }
+
+    private fun verifySuccess(fen: String?) {
+        lastAutoclickedFen = lastBaseFen ?: lastStableFen
+        if (fen != null) {
+            lastStableFen = fen
+        }
+        verifyRetries = 0
+        pendingPromotionMove = null
+        promoSlotRetries = 0
+        retryPromoSlotOnly = false
+        reportStatus("Move verified")
+        transitionTo(MachineState.IDLE)
+    }
+
+    // ------------------------------------------------------------------
+    // Mid-turn arming Cases A / B / C
+    // ------------------------------------------------------------------
+
+    private fun handleArmedMidTurn() {
+        if (paused || autoplayLocked) return
+        if (currentState in setOf(
+                MachineState.INIT,
+                MachineState.REGION_SELECT,
+                MachineState.CALIBRATE,
+                MachineState.CLICKING,
+                MachineState.VERIFYING,
+                MachineState.PAUSED,
+            )
+        ) {
+            return
+        }
+        val tracker = effectiveTracker
+        if (tracker != null && tracker.calibrated && tracker.lastConfidence < config.confidenceThreshold) {
+            appendLog("INFO", "Autoclick armed — waiting for higher vision confidence")
+            return
+        }
+
+        val curFen = tracker?.lastFen ?: lastBaseFen ?: lastStableFen
+        if (curFen == null || checkGameOver(curFen)) return
+
+        if (fenTurn(curFen) != ourColor) {
+            reportStatus("Autoclick ARMED — waiting for opponent move")
+            return
+        }
+
+        if (lastAutoclickedFen != null && fensMatch(curFen, lastAutoclickedFen!!)) {
+            reportStatus("Position already played — waiting for opponent")
+            return
+        }
+
+        // Case B: analysis already in flight for this position
+        if (currentState == MachineState.ANALYZING &&
+            !analysisDone &&
+            lastBaseFen != null &&
+            fensMatch(curFen, lastBaseFen!!)
+        ) {
+            executeOnAnalysisReady = true
+            reportStatus("Autoclick ARMED — will execute when analysis finishes")
+            return
+        }
+
+        // Case A: best move already computed & legal for the current FEN
+        val candidate = analysisMove ?: lastBestMoveUci
+        if (candidate != null && lastBaseFen != null && fensMatch(curFen, lastBaseFen!!)) {
+            val board = ChessBoard.fromFenOrNull(curFen)
+            val legalMove = board?.legalMoves()?.firstOrNull { it.toUci() == candidate }
+            if (board != null && legalMove != null) {
+                board.push(legalMove)
+                expectedFen = board.fen()
+                analysisMove = candidate
+                executeOnAnalysisReady = false
+                if (candidate.length > 4) {
+                    tracker?.setExpectedPromotion(candidate[4])
+                }
+                clearOverlay()
+                moveDispatcher?.setArmed(true)
+                appendLog("INFO", "Mid-turn Case A: executing computed best move $candidate")
+                transitionTo(MachineState.CLICKING)
+                return
+            }
+        }
+
+        // Case C: on our turn with no move computed yet -> analyze immediately & click
+        executeOnAnalysisReady = true
+        lastBaseFen = curFen
+        lastStableFen = curFen
+        clearOverlay()
+        moveDispatcher?.setArmed(true)
+        appendLog("INFO", "Mid-turn Case C: starting immediate analysis & execution")
+        transitionTo(MachineState.DETECTED_MOVE)
+    }
+
+    // ------------------------------------------------------------------
+    // Orientation
+    // ------------------------------------------------------------------
+
+    private suspend fun applyOrientationInternal(
+        requested: BoardOrientation,
+        persistConfig: Boolean = true,
+    ) {
+        config = config.copy(orientation = requested).sanitized()
+        _configFlow.value = config
+        if (persistConfig) {
+            persistConfigQuietly(config)
+        }
+
+        val prevDisplay = resolvedOrientation
+        val resolved: BoardOrientation = if (requested == BoardOrientation.AUTO) {
+            effectiveTracker?.setOrientation(BoardOrientation.AUTO)
+            val region = _boardRegion.value
+            val inferred = if (region != null && region.isValid && effectiveTracker != null) {
+                val frame = captureCleanFrame(allowTempHide = overlayVisible)
+                frame?.use { f -> effectiveTracker.inferOrientation(f, region) }
+            } else {
+                null
+            }
+            when (inferred) {
+                BoardOrientation.WHITE_BOTTOM, BoardOrientation.BLACK_BOTTOM -> inferred
+                else -> prevDisplay
+            }
+        } else {
+            effectiveTracker?.setOrientation(requested)
+            requested
+        }
+
+        updateResolvedOrientation(resolved)
+        val sideTxt = if (resolved == BoardOrientation.BLACK_BOTTOM) "Black" else "White"
+        reportStatus(if (requested == BoardOrientation.AUTO) "Playing as Auto ($sideTxt)" else "Playing as $sideTxt")
+
+        if (currentState !in setOf(MachineState.INIT, MachineState.REGION_SELECT, MachineState.PAUSED)) {
+            cancelAnalysis()
+            clearOverlay()
+            lastAutoclickedFen = null
+            executeOnAnalysisReady = false
+            pendingFen = null
+            pendingCount = 0
+            if (prevDisplay != resolved && effectiveTracker != null) {
+                effectiveTracker.resetCalibration()
+                detectionFailures = 0
+                transitionTo(MachineState.CALIBRATE)
+            } else {
+                val curFen = effectiveTracker?.lastFen ?: lastBaseFen ?: lastStableFen
+                if (curFen != null && !checkGameOver(curFen) && fenTurn(curFen) == ourColor) {
+                    transitionTo(MachineState.DETECTED_MOVE)
+                }
+            }
+        }
+        emitTelemetry(force = true)
+    }
+
+    private fun updateResolvedOrientation(orient: BoardOrientation) {
+        val normalized = if (orient == BoardOrientation.BLACK_BOTTOM) {
+            BoardOrientation.BLACK_BOTTOM
+        } else {
+            BoardOrientation.WHITE_BOTTOM
+        }
+        resolvedOrientation = normalized
+        ourColor = colorForOrientation(normalized)
+        effectiveTracker?.setPreferredTurn(ourColor)
+        overlayController?.setOrientation(normalized)
+    }
+
+    // ------------------------------------------------------------------
+    // Analysis & capture helpers
+    // ------------------------------------------------------------------
+
+    private fun startAnalysis(fen: String) {
+        val cancelFlag: AtomicBoolean
+        val gen: Long
+        synchronized(analysisLock) {
+            activeCancelFlag.set(true)
+            activeAnalysisJob?.cancel()
+            gen = analysisGeneration.incrementAndGet()
+            cancelFlag = AtomicBoolean(false)
+            activeCancelFlag = cancelFlag
+            analysisDone = false
+            analysisMove = null
+            analysisScore = null
+            analysisResult = null
+        }
+
+        val engine = enginePort
+        if (engine == null) {
+            analysisDone = true
+            wake()
+            return
+        }
+
+        val scope = parentScope ?: fallbackAnalysisScope ?: CoroutineScope(SupervisorJob() + ioDispatcher).also {
+            fallbackAnalysisScope = it
+        }
+
+        analysisStartedAtMs = monotonicNowMs()
+        reportStatus("Analysis started")
+
+        val cfgSnapshot = config
+        val multipv = minOf(3, maxOf(cfgSnapshot.showTopMoves, cfgSnapshot.multipv)).coerceAtLeast(1)
+        val depth = cfgSnapshot.analysisDepth.takeIf { it > 0 }
+        val timeMs = cfgSnapshot.analysisTimeMs.takeIf { it > 0L }
+        val skill = cfgSnapshot.skillLevel
+
+        val job = scope.launch(ioDispatcher) {
+            try {
+                if (engine.isCrashed) {
+                    appendLog("WARN", "Engine crashed – attempting restart")
+                    val restarted = runCatching { engine.restart() }.getOrDefault(false)
+                    if (!restarted) {
+                        synchronized(analysisLock) {
+                            if (gen == analysisGeneration.get()) {
+                                analysisDone = true
+                            }
+                        }
+                        wake()
+                        return@launch
+                    }
+                }
+
+                if (!engine.isRunning) {
+                    appendLog("WARN", "Engine unavailable – skipping analysis")
+                    synchronized(analysisLock) {
+                        if (gen == analysisGeneration.get()) {
+                            analysisDone = true
+                        }
+                    }
+                    wake()
+                    return@launch
+                }
+
+                val res = engine.analysePosition(
+                    fen = fen,
+                    depth = depth,
+                    timeLimitMs = timeMs,
+                    multipv = multipv,
+                    skillLevel = skill,
+                )
+
+                synchronized(analysisLock) {
+                    if (gen != analysisGeneration.get() || cancelFlag.get()) {
+                        return@launch
+                    }
+                    analysisResult = res
+                    analysisMove = res?.bestMove
+                    analysisScore = res?.scoreCp
+                    lastLatencyMs = if (res != null && res.elapsedMs > 0L) {
+                        res.elapsedMs.toFloat()
+                    } else {
+                        (monotonicNowMs() - analysisStartedAtMs).toFloat()
+                    }
+                }
+            } catch (_: CancellationException) {
+                // Cancelled cleanly
+            } catch (t: Throwable) {
+                appendLog("ERROR", "Analysis coroutine failed: ${t.message}")
+            } finally {
+                synchronized(analysisLock) {
+                    if (gen == analysisGeneration.get()) {
+                        analysisDone = true
+                    }
+                }
+                wake()
+            }
+        }
+
+        synchronized(analysisLock) {
+            if (gen == analysisGeneration.get() && !cancelFlag.get()) {
+                activeAnalysisJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    private fun cancelAnalysis() {
+        synchronized(analysisLock) {
+            analysisGeneration.incrementAndGet()
+            activeCancelFlag.set(true)
+            activeAnalysisJob?.cancel()
+            activeAnalysisJob = null
+            analysisDone = true
+            analysisMove = null
+            analysisScore = null
+            analysisResult = null
+        }
+        enginePort?.cancelActiveAnalysis()
+        reportStatus("Analysis cancelled")
+    }
+
+    private suspend fun captureCleanFrame(allowTempHide: Boolean): CapturedFrame? {
+        val src = frameSource ?: return null
+        val overlay = overlayController
+        val mustHide = allowTempHide &&
+            overlayVisible &&
+            overlay != null &&
+            overlay.flagSecureMode.value != FlagSecureMode.PASS_THROUGH
+
+        if (!mustHide) {
+            return src.acquireLatestFrame()
+        }
+
+        overlay.setOverlayTemporarilyHidden(hidden = true, waitSentinelCheck = true)
+        return try {
+            src.acquireNextNonNullFrame(TEMP_HIDE_FRAME_TIMEOUT_MS) ?: src.acquireLatestFrame()
+        } finally {
+            withContext(NonCancellable) {
+                overlay.setOverlayTemporarilyHidden(hidden = false, waitSentinelCheck = false)
+            }
+        }
+    }
+
+    private suspend fun boardMatchesBase(): Boolean {
+        val base = lastBaseFen ?: return false
+        val tracker = effectiveTracker ?: return false
+        val region = _boardRegion.value ?: return false
+        val frame = captureCleanFrame(allowTempHide = overlayVisible) ?: return false
+        val fen = frame.use { f -> tracker.detect(f, region) } ?: return false
+        return fensMatch(fen, base)
+    }
+
+    private suspend fun detectPositionChangeDuringAnalysis(): Boolean {
+        val tracker = effectiveTracker ?: return false
+        val region = _boardRegion.value ?: return false
+        val frame = captureCleanFrame(allowTempHide = overlayVisible) ?: return false
+        val fen = frame.use { f -> tracker.detect(f, region) } ?: return false
+        if (expectedFen != null && fensMatch(fen, expectedFen!!)) return false
+        return fen != lastStableFen
+    }
+
+    private fun clearOverlay() {
+        val overlay = overlayController ?: return
+        if (overlayVisible) {
+            overlay.clearOverlay()
+            overlay.setOverlayVisible(false)
+            overlayVisible = false
+        }
+    }
+
+    private fun checkGameOver(fen: String): Boolean {
+        val board = ChessBoard.fromFenOrNull(fen) ?: return false
+        if (board.isGameOver()) {
+            if (!gameOverReported) {
+                val res = board.result()
+                appendLog("INFO", "Game over! Result: $res")
+                reportStatus("Game over: $res")
+                gameOverReported = true
+            }
+            lastStableFen = fen
+            return true
+        }
+        gameOverReported = false
+        return false
+    }
+
+    private fun incVerifyRetries(): Boolean {
+        verifyRetries++
+        return verifyRetries <= maxVerifyRetries
+    }
+
+    private suspend fun saveRegionInternal(rect: ScreenRect) {
+        _boardRegion.value = rect
+        runCatching { preferencesRepository?.saveBoardRegion(rect) }
+    }
+
+    private suspend fun persistConfigQuietly(cfg: ChessConfig) {
+        runCatching { preferencesRepository?.saveConfig(cfg) }
+    }
+
+    private suspend fun sleepInterruptible(ms: Long) {
+        if (ms <= 0L) return
+        withTimeoutOrNull(ms) {
+            wakeChannel.receive()
+        }
+    }
+
+    private fun computePollIntervalMs(): Long =
+        (1000.0f / config.fps.coerceAtLeast(0.5f)).toLong().coerceAtLeast(50L)
+
+    private fun transitionTo(newState: MachineState) {
+        if (newState == MachineState.IDLE ||
+            newState == MachineState.REGION_SELECT ||
+            newState == MachineState.PAUSED
+        ) {
+            expectedFen = null
+            pendingPromotionMove = null
+            promoSlotRetries = 0
+            retryPromoSlotOnly = false
+        }
+        if (newState != currentState) {
+            appendLog("DEBUG", "State: $currentState -> $newState")
+            currentState = newState
+            _state.value = newState
+            emitTelemetry(force = true)
+        }
+    }
+
+    private fun reportStatus(msg: String) {
+        statusMessage = msg
+        appendLog("INFO", msg)
+        emitTelemetry(force = true)
+    }
+
+    private fun recordFpsTick() {
+        val now = monotonicNowMs()
+        fpsTimestamps.addLast(now)
+        while (fpsTimestamps.size > 20) {
+            fpsTimestamps.removeFirst()
+        }
+    }
+
+    private fun computeFps(): Float {
+        if (fpsTimestamps.size < 2) return 0f
+        val spanMs = fpsTimestamps.last() - fpsTimestamps.first()
+        if (spanMs <= 0L) return 0f
+        return ((fpsTimestamps.size - 1) * 1000.0f) / spanMs.toFloat()
+    }
+
+    private fun emitTelemetry(force: Boolean = false) {
+        val now = monotonicNowMs()
+        if (!force && (now - lastTelemetryEmitMs) < TELEMETRY_THROTTLE_MS) {
+            return
+        }
+        lastTelemetryEmitMs = now
+
+        val tracker = effectiveTracker
+        val res = lastAnalysisResult
+        val evalText = if (res != null) {
+            AnalysisResult.formatScoreWhite(res.scoreWhiteCp, res.mateWhite)
+        } else {
+            "?"
+        }
+
+        _telemetry.value = TelemetrySnapshot(
+            state = currentState,
+            statusMessage = statusMessage,
+            currentFen = tracker?.lastFen ?: lastStableFen,
+            lastBestMoveUci = lastBestMoveUci,
+            evalText = evalText,
+            evalWhiteCp = res?.scoreWhiteCp,
+            mateWhite = res?.mateWhite,
+            multipvLines = res?.lines.orEmpty(),
+            threatMove = res?.effectiveThreatMove,
+            wdl = res?.lines?.firstOrNull()?.wdl,
+            visionBackend = if (tracker != null) "ONNX" else "",
+            visionProvider = tracker?.providerShort.orEmpty(),
+            visionLatencyMs = tracker?.lastLatencyMs ?: 0f,
+            confidence = tracker?.lastConfidence ?: 0f,
+            fps = computeFps(),
+            resolvedOrientation = resolvedOrientation,
+            autoclickArmed = autoclickArmed,
+            overlayEnabled = overlayEnabled,
+            paused = paused,
+            engineRunning = enginePort?.isRunning == true,
+            thermalStatus = thermalGovernor?.thermalLevel?.value?.label ?: "NONE",
+        )
+    }
+
+    private fun appendLog(level: String, message: String) {
+        val line = "${timeFmt.format(Date())} [$level] $message"
+        val snapshot = synchronized(logLock) {
+            logRing.addLast(line)
+            while (logRing.size > MAX_LOG_LINES) {
+                logRing.removeFirst()
+            }
+            logRing.toList()
+        }
+        _logs.value = snapshot
+    }
+
+    companion object {
+        const val MAX_LOG_LINES = 250
+        const val DEFAULT_VERIFY_TIMEOUT_MS = 1_500L
+        const val DEFAULT_VERIFY_POLL_INTERVAL_MS = 150L
+        const val DEFAULT_MAX_VERIFY_RETRIES = 2
+        const val DEFAULT_MAX_DETECTION_FAILURES = 20
+        const val CALIBRATE_MAX_FAILURES = 10
+        const val PAUSED_POLL_MS = 150L
+        const val ANALYZING_POLL_MS = 100L
+        const val PERIODIC_PEEK_INTERVAL_MS = 1_000L
+        const val TEMP_HIDE_FRAME_TIMEOUT_MS = 350L
+        const val TELEMETRY_THROTTLE_MS = 250L
+        const val DEFAULT_OWN_PACKAGE = "com.chessscreenanalyzer.android"
+
+        fun resolveInitialOrientation(configured: BoardOrientation): BoardOrientation =
+            if (configured == BoardOrientation.BLACK_BOTTOM) {
+                BoardOrientation.BLACK_BOTTOM
+            } else {
+                BoardOrientation.WHITE_BOTTOM
+            }
+
+        fun colorForOrientation(orientation: BoardOrientation): String =
+            if (orientation == BoardOrientation.BLACK_BOTTOM) "b" else "w"
+
+        fun fenTurn(fen: String?): String? {
+            if (fen.isNullOrBlank()) return null
+            val parts = fen.trim().split(Regex("\\s+"))
+            return parts.getOrNull(1)?.takeIf { it == "w" || it == "b" }
+        }
+
+        /** Piece-placement-only FEN comparison matching desktop `_fens_match`. */
+        fun fensMatch(fenA: String, fenB: String): Boolean {
+            val boardA = ChessBoard.fromFenOrNull(fenA)?.boardFen()
+            val boardB = ChessBoard.fromFenOrNull(fenB)?.boardFen()
+            if (boardA != null && boardB != null) {
+                return boardA == boardB
+            }
+            return fenA.trim().substringBefore(' ') == fenB.trim().substringBefore(' ')
+        }
+
+        /**
+         * Returns true if [candidateFen] matches any legal 1-ply or 2-ply promotion completion
+         * from [fromSq] -> [toSq] (handling Auto-Queen forcing 'q' when engine chose 'n'/'r'/'b').
+         */
+        fun isCompletedPromotionFen(
+            baseFen: String?,
+            fromSq: String,
+            toSq: String,
+            candidateFen: String?,
+        ): Boolean {
+            if (baseFen.isNullOrBlank() || candidateFen.isNullOrBlank()) return false
+            val baseBoard = ChessBoard.fromFenOrNull(baseFen) ?: return false
+            val targetPlacement = ChessBoard.fromFenOrNull(candidateFen)?.boardFen()
+                ?: candidateFen.trim().substringBefore(' ')
+            return BoardDiffMatcher.matchPromotionMove(baseBoard, fromSq, toSq, targetPlacement) != null
+        }
+
+        /**
+         * Returns true if [candidateFen] is a legal 2-ply continuation from [baseFen] whose
+         * first move equals [expectedMoveUci] (e.g., instant opponent premove reply).
+         */
+        fun isTwoPlyCompletedWithOurMove(
+            baseFen: String,
+            expectedMoveUci: String,
+            candidateFen: String,
+        ): Boolean {
+            val baseBoard = ChessBoard.fromFenOrNull(baseFen) ?: return false
+            val targetPlacement = ChessBoard.fromFenOrNull(candidateFen)?.boardFen()
+                ?: candidateFen.trim().substringBefore(' ')
+            val matched = BoardDiffMatcher.matchTwoPlyWithMoves(baseBoard, targetPlacement) ?: return false
+            return matched.second.firstOrNull()?.toUci() == expectedMoveUci
+        }
+    }
+}
