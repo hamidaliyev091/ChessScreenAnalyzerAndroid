@@ -206,4 +206,67 @@ class YoloLocatorAndChangeDetectorTest {
         val d4 = detector.evaluate(moveFrame, 800, 800, 800 * 4, 4, board, sampleMask = mask)
         assertEquals(FrameChangeDecision.UNCHANGED, d4.decision)
     }
+
+    @Test
+    fun edgeToEdgePortraitLichess1440x3168BoardSnapsClampedWithoutOob() {
+        val imgW = 1440
+        val imgH = 3168
+        val trueBoard = ScreenRect(0, 864, 1440, 1440)
+        val rgba = ByteBuffer.allocateDirect(imgW * imgH * 4)
+
+        for (y in 0 until imgH) {
+            val inY = y in trueBoard.top until trueBoard.bottom
+            val rowOff = y * imgW * 4
+            for (x in 0 until imgW) {
+                val off = rowOff + x * 4
+                val v = if (inY) {
+                    val r = ((y - trueBoard.top) * 8) / trueBoard.height
+                    val c = (x * 8) / trueBoard.width
+                    if ((r + c) % 2 == 0) 240 else 130
+                } else {
+                    22
+                }
+                rgba.put(off, v.toByte())
+                rgba.put(off + 1, v.toByte())
+                rgba.put(off + 2, v.toByte())
+                rgba.put(off + 3, 255.toByte())
+            }
+        }
+        rgba.rewind()
+
+        // Slightly vertically stretched YOLO candidate spanning full 0..1440 width
+        val yoloCand = ScreenRect(0, 830, 1440, 1500)
+        val snapped = SobelBoardSnapper.snapSquareBoard(
+            rgba = rgba,
+            imgWidth = imgW,
+            imgHeight = imgH,
+            rowStride = imgW * 4,
+            pixelStride = 4,
+            candidate = yoloCand,
+            effMin = 140,
+        )
+        assertTrue("Expected left >= 0, got ${snapped.left}", snapped.left >= 0)
+        assertTrue("Expected right <= 1440, got ${snapped.right}", snapped.right <= imgW)
+        assertTrue("Expected bottom <= 3168, got ${snapped.bottom}", snapped.bottom <= imgH)
+        assertEquals(1440, snapped.width)
+        assertEquals(1440, snapped.height)
+        val iou = SobelBoardSnapper.boxIoU(snapped, trueBoard)
+        assertTrue("Expected portrait edge-to-edge IoU >= 0.96, got $iou ($snapped)", iou >= 0.96f)
+
+        // Also test via YoloBoardLocator with normalized coords in 640x640 letterbox (scale=640/3168, padLeft=(640-nw)/2)
+        val scale = 640.0 / imgH.toDouble()
+        val nw = kotlin.math.round(imgW * scale).toInt()
+        val padLeft = (640 - nw) / 2
+        val cxNorm = ((720.0 * scale) + padLeft).toFloat() / 640.0f
+        val cyNorm = (1580.0 * scale).toFloat() / 640.0f
+        val bwNorm = (1440.0 * scale).toFloat() / 640.0f
+        val bhNorm = (1500.0 * scale).toFloat() / 640.0f
+        val locator = YoloBoardLocator(FakeYoloBackend(listOf(floatArrayOf(cxNorm, cyNorm, bwNorm, bhNorm, 0.93f))))
+
+        val result = locator.locateBoard(rgba, imgW, imgH, imgW * 4, 4)
+        assertNotNull(result)
+        val det = result!!.rect
+        assertTrue("Locator rect right must stay <= 1440, got ${det.right}", det.right <= imgW)
+        assertTrue("Locator IoU >= 0.96, got ${SobelBoardSnapper.boxIoU(det, trueBoard)}", SobelBoardSnapper.boxIoU(det, trueBoard) >= 0.96f)
+    }
 }

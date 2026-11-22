@@ -104,9 +104,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.setAppInForeground(true)
+    }
+
     override fun onResume() {
         super.onResume()
         viewModel.refreshPermissions()
+    }
+
+    override fun onStop() {
+        viewModel.setAppInForeground(false)
+        super.onStop()
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
@@ -144,11 +154,33 @@ class MainActivity : ComponentActivity() {
                                     viewModel.toggleStartPause()
                                 }
                             },
-                            onSelectRegion = { viewModel.requestRegionSelect() },
-                            onAutoDetect = { viewModel.autoDetectBoard() },
+                            onSelectRegion = {
+                                if (!state.permissions.overlayGranted) {
+                                    viewModel.showToast("Grant 'Display over other apps' first")
+                                    viewModel.navigate(AppDestination.ONBOARDING)
+                                } else if (!state.permissions.projectionActive) {
+                                    viewModel.showToast("Start Screen Capture first")
+                                    launchScreenCaptureConsent()
+                                } else {
+                                    moveTaskToBack(true)
+                                    viewModel.requestRegionSelectAfterDelay(300L)
+                                }
+                            },
+                            onAutoDetect = {
+                                if (!state.permissions.projectionActive) {
+                                    viewModel.showToast("Start Screen Capture first")
+                                    launchScreenCaptureConsent()
+                                } else {
+                                    viewModel.autoDetectBoard()
+                                }
+                            },
                             onResync = { viewModel.resync() },
                             onToggleArm = { viewModel.toggleArm() },
                             onToggleOverlay = { viewModel.toggleOverlay() },
+                            onStopAndExit = {
+                                viewModel.shutdownAll()
+                                finishAndRemoveTask()
+                            },
                             onSelectOrientation = { viewModel.setOrientation(it) },
                             onFlipPreviewBoard = { viewModel.flipPreviewBoard() },
                             onCopyFen = { copyToClipboard(it) },

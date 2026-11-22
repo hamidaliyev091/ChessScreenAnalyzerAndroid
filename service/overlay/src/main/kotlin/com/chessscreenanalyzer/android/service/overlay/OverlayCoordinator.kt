@@ -60,6 +60,9 @@ class OverlayCoordinator(
 
     private var activeSelectorView: RegionSelectorOverlayView? = null
 
+    val isRegionSelectorShowing: Boolean
+        get() = activeSelectorView != null
+
     private val dismissRunnable = Runnable {
         clearMoveGraphicsOnly()
     }
@@ -337,13 +340,11 @@ class OverlayCoordinator(
 
     suspend fun selectRegion(initialSelection: ScreenRect? = null): ScreenRect? =
         withContext(Dispatchers.Main) {
-            if (!canDrawOverlays()) return@withContext null
-            // Remove any prior lingering selector safely
-            activeSelectorView?.let { old ->
-                if (old.isAttachedToWindow) {
-                    runCatching { windowManager.removeViewImmediate(old) }
-                }
-                activeSelectorView = null
+            if (!canDrawOverlays() || activeSelectorView != null) return@withContext null
+
+            val restoreHudVisibility = (hudPillView?.visibility == android.view.View.VISIBLE) && _hudVisible.value
+            if (restoreHudVisibility) {
+                hudPillView?.visibility = android.view.View.GONE
             }
 
             displayBounds = OverlayWindowManager.physicalDisplayBounds(context)
@@ -355,6 +356,9 @@ class OverlayCoordinator(
                     }
                     if (activeSelectorView === selector) {
                         activeSelectorView = null
+                    }
+                    if (restoreHudVisibility && _hudVisible.value) {
+                        hudPillView?.visibility = android.view.View.VISIBLE
                     }
                     if (cont.isActive) cont.resume(result)
                 }
@@ -370,6 +374,9 @@ class OverlayCoordinator(
                     windowManager.addView(selector, lp)
                 } catch (_: Throwable) {
                     activeSelectorView = null
+                    if (restoreHudVisibility && _hudVisible.value) {
+                        hudPillView?.visibility = android.view.View.VISIBLE
+                    }
                     if (cont.isActive) cont.resume(null)
                     return@suspendCancellableCoroutine
                 }
@@ -381,6 +388,9 @@ class OverlayCoordinator(
                         }
                         if (activeSelectorView === selector) {
                             activeSelectorView = null
+                        }
+                        if (restoreHudVisibility && _hudVisible.value) {
+                            hudPillView?.visibility = android.view.View.VISIBLE
                         }
                     }
                 }

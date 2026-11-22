@@ -56,3 +56,14 @@ $env:ANDROID_HOME = "C:\Users\hamid\AppData\Local\Android\Sdk"
 # Run instrumented hardware pipeline verification on connected device
 .\gradlew.bat connectedFullDebugAndroidTest --console=plain
 ```
+
+---
+
+## Runtime Lifecycle & Testing Invariants
+
+- **Capture-active precondition & lazy Stockfish:** `AnalysisStateMachine` gates `CALIBRATE`, `IDLE` capture loops, `Auto-Detect`, `Resync`, and Stockfish startup on `isCaptureActive()`, starting `libstockfish.so` lazily on `onCaptureStarted()` or first analysis.
+- **Portrait edge-to-edge board snapping:** `SobelBoardSnapper` clamps every candidate and return box to image bounds and snaps full-width portrait boards (`imgWidth <= imgHeight` touching horizontal edges) using vertical Sobel comb-peak starts so `VisionPreprocessor` never receives out-of-bounds crops.
+- **HUD foreground auto-hide:** `AppContainer.setAppInForeground()` hides `FloatingHudPillView` whenever `MainActivity` is in the foreground and shows it only when `!appInForeground && captureActive && overlayEnabled && Settings.canDrawOverlays`.
+- **Safe service teardown:** `shutdownAll()` / `stopCaptureAndAnalysis()` stop `CaptureForegroundService` via `context.stopService(...)` and explicit `NotificationManager.cancel(NOTIFICATION_ID)` rather than `startForegroundService()` stop intents (preventing `ForegroundServiceDidNotStartInTimeException`).
+- **Robolectric main-thread coroutines:** Never call `suspend` functions that switch with `withContext(Dispatchers.Main)` from `runBlocking` on Robolectric's main thread; drive them with `CoroutineScope(SupervisorJob() + Dispatchers.Main)` + `Shadows.shadowOf(Looper.getMainLooper()).idle()`.
+- **Gradle heap:** `gradle.properties` pins `org.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8` for AGP 9 + Lint + 369 MB APK packaging.

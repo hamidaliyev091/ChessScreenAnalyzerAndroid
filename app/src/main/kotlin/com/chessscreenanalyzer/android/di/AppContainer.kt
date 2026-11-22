@@ -1,5 +1,6 @@
 package com.chessscreenanalyzer.android.di
 
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ContentResolver
 import android.content.Context
@@ -93,6 +94,12 @@ class AppContainer(context: Context) {
     @Volatile
     var activitySwatchBounds: ScreenRect? = null
 
+    @Volatile
+    private var appInForeground: Boolean = false
+
+    @Volatile
+    private var singleAppProbeDoneForSession: Boolean = false
+
     init {
         stateMachine = AnalysisStateMachine(
             frameSource = capturePipeline,
@@ -110,6 +117,7 @@ class AppContainer(context: Context) {
 
         CaptureServiceRegistry.stateMachine = stateMachine
         CaptureServiceRegistry.overlayController = overlayBridge
+        CaptureServiceRegistry.onShutdownAll = { shutdownAll() }
         CaptureServiceRegistry.notificationSmallIconRes = R.mipmap.ic_launcher
         CaptureServiceRegistry.contentLaunchIntentFactory = { ctx ->
             val launch = Intent(ctx, MainActivity::class.java).apply {
@@ -129,6 +137,7 @@ class AppContainer(context: Context) {
             HudActionCallbacks(
                 onTogglePause = { stateMachine.togglePause() },
                 onAutoDetect = { stateMachine.autoDetectBoard() },
+                onSelectRegion = { stateMachine.requestRegionSelect() },
                 onToggleArm = {
                     val next = !stateMachine.telemetry.value.autoclickArmed
                     if (next && !AccessibilityBridge.isConnected.value) {
@@ -146,9 +155,9 @@ class AppContainer(context: Context) {
                     }
                     stateMachine.setOrientation(next)
                 },
-                onEmergencyStop = {
-                    stateMachine.emergencyAbort()
-                },
+                onStopCapture = { stopCaptureAndAnalysis() },
+                onCloseAll = { shutdownAll() },
+                onEmergencyStop = {},
             ),
         )
 
@@ -180,15 +189,65 @@ class AppContainer(context: Context) {
 
     fun ensureStateMachineRunning() {
         stateMachine.startLoop(appScope)
-        if (Settings.canDrawOverlays(appContext) && stateMachine.configFlow.value.overlayEnabled) {
-            overlayCoordinator.showHudPill()
+        syncHudPillVisibility()
+    }
+
+    fun setAppInForeground(inForeground: Boolean) {
+        appInForeground = inForeground
+        syncHudPillVisibility()
+        if (!inForeground && capturePipeline.captureActive.value && !singleAppProbeDoneForSession) {
+            appScope.launch {
+                runSingleAppHudProbeIfNeeded()
+            }
         }
     }
 
+    fun syncHudPillVisibility() {
+        val shouldShow = !appInForeground &&
+            capturePipeline.captureActive.value &&
+            stateMachine.configFlow.value.overlayEnabled &&
+            Settings.canDrawOverlays(appContext)
+        if (shouldShow) {
+            overlayCoordinator.showHudPill()
+        } else {
+            overlayCoordinator.hideHudPill()
+        }
+    }
+
+    fun stopCaptureAndAnalysis() {
+        moveDispatcher.emergencyAbort()
+        moveDispatcher.setArmed(false)
+        stateMachine.disarmAutoclick()
+        stateMachine.stopLoop()
+        appScope.launch {
+            stateMachine.stopEngine()
+        }
+        capturePipeline.stopCapture(notifyStateMachine = false)
+        runCatching { appContext.stopService(Intent(appContext, CaptureForegroundService::class.java)) }
+        appContext.getSystemService(NotificationManager::class.java)?.cancel(CaptureForegroundService.NOTIFICATION_ID)
+        singleAppProbeDoneForSession = false
+        overlayCoordinator.clearOverlay()
+        overlayCoordinator.hideHudPill()
+    }
+
+    fun shutdownAll() {
+        moveDispatcher.emergencyAbort()
+        moveDispatcher.setArmed(false)
+        stateMachine.disarmAutoclick()
+        stateMachine.stopLoop()
+        appScope.launch {
+            stateMachine.stopEngine()
+            runCatching { stockfishClient.stop() }
+        }
+        capturePipeline.stopCapture(notifyStateMachine = false)
+        runCatching { appContext.stopService(Intent(appContext, CaptureForegroundService::class.java)) }
+        appContext.getSystemService(NotificationManager::class.java)?.cancel(CaptureForegroundService.NOTIFICATION_ID)
+        singleAppProbeDoneForSession = false
+        overlayCoordinator.destroy()
+    }
+
     fun stopCaptureAndPipeline() {
-        val stopIntent = CaptureForegroundService.createStopIntent(appContext)
-        runCatching { appContext.startService(stopIntent) }
-        capturePipeline.stopCapture(notifyStateMachine = true)
+        shutdownAll()
     }
 
     private fun observeStreams() {
@@ -218,19 +277,34 @@ class AppContainer(context: Context) {
         }
 
         appScope.launch {
+            stateMachine.configFlow.collect {
+                syncHudPillVisibility()
+            }
+        }
+
+        appScope.launch {
             capturePipeline.captureActive
                 .collect { active ->
                     if (active) {
+                        singleAppProbeDoneForSession = false
                         ensureStateMachineRunning()
-                        runStartupProbes()
+                        stateMachine.onCaptureStarted()
+                        runFlagSecureProbeOnly()
+                        syncHudPillVisibility()
+                        if (!appInForeground) {
+                            runSingleAppHudProbeIfNeeded()
+                        }
+                    } else {
+                        singleAppProbeDoneForSession = false
+                        syncHudPillVisibility()
                     }
                 }
         }
     }
 
-    private suspend fun runStartupProbes() {
+    private suspend fun runFlagSecureProbeOnly() {
         if (!Settings.canDrawOverlays(appContext)) return
-        // Give Activity swatch and HUD pill a brief frame to settle before sampling ImageReader
+        // Give Activity swatch a brief frame to settle before sampling ImageReader
         delay(150L)
 
         overlayCoordinator.runFlagSecureProbe(activitySwatchRect = activitySwatchBounds) { cx, cy ->
@@ -240,17 +314,20 @@ class AppContainer(context: Context) {
                 sampleRgbPixel(f, cx, cy)
             }
         }
+    }
 
-        if (stateMachine.configFlow.value.overlayEnabled) {
-            overlayCoordinator.showHudPill()
-            delay(180L)
-            overlayCoordinator.getHudStatusDotProbeRegion()?.let { (dotRect, dotColor) ->
-                capturePipeline.probeSingleAppHudVisibility(
-                    hudRegion = dotRect,
-                    expectedArgb = dotColor,
-                    timeoutMs = 900L,
-                )
-            }
+    private suspend fun runSingleAppHudProbeIfNeeded() {
+        if (singleAppProbeDoneForSession) return
+        if (!Settings.canDrawOverlays(appContext) || appInForeground) return
+        if (!capturePipeline.captureActive.value || !stateMachine.configFlow.value.overlayEnabled) return
+        singleAppProbeDoneForSession = true
+        delay(180L)
+        overlayCoordinator.getHudStatusDotProbeRegion()?.let { (dotRect, dotColor) ->
+            capturePipeline.probeSingleAppHudVisibility(
+                hudRegion = dotRect,
+                expectedArgb = dotColor,
+                timeoutMs = 900L,
+            )
         }
     }
 

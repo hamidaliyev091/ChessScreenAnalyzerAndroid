@@ -26,6 +26,7 @@ import com.chessscreenanalyzer.android.ui.state.LogFilter
 import com.chessscreenanalyzer.android.ui.state.MainUiState
 import com.chessscreenanalyzer.android.ui.state.PermissionReadiness
 import com.chessscreenanalyzer.android.ui.state.SettingsTab
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -138,7 +139,10 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         refreshPermissions()
-        container.ensureStateMachineRunning()
+    }
+
+    fun setAppInForeground(inForeground: Boolean) {
+        container.setAppInForeground(inForeground)
     }
 
     fun refreshPermissions() {
@@ -164,9 +168,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
                 ),
             )
         }
-        if (overlayGranted && machine.configFlow.value.overlayEnabled) {
-            container.overlayCoordinator.showHudPill()
-        }
+        container.syncHudPillVisibility()
     }
 
     fun navigate(destination: AppDestination) {
@@ -212,14 +214,46 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             navigate(AppDestination.ONBOARDING)
             return
         }
+        if (!container.capturePipeline.captureActive.value) {
+            showToast("Start Screen Capture first")
+            return
+        }
+        container.ensureStateMachineRunning()
         machine.requestRegionSelect()
     }
 
+    fun requestRegionSelectAfterDelay(delayMs: Long = 300L) {
+        if (!Settings.canDrawOverlays(getApplication())) {
+            showToast("Grant 'Display over other apps' first")
+            navigate(AppDestination.ONBOARDING)
+            return
+        }
+        if (!container.capturePipeline.captureActive.value) {
+            showToast("Start Screen Capture first")
+            return
+        }
+        viewModelScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            container.ensureStateMachineRunning()
+            machine.requestRegionSelect()
+        }
+    }
+
     fun autoDetectBoard() {
+        if (!container.capturePipeline.captureActive.value) {
+            showToast("Start Screen Capture first")
+            return
+        }
+        container.ensureStateMachineRunning()
         machine.autoDetectBoard()
     }
 
     fun resync() {
+        if (!container.capturePipeline.captureActive.value) {
+            showToast("Start Screen Capture first")
+            return
+        }
+        container.ensureStateMachineRunning()
         machine.resync()
     }
 
@@ -236,11 +270,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
     fun toggleOverlay() {
         val next = !machine.configFlow.value.overlayEnabled
         machine.setOverlayEnabled(next)
-        if (next && Settings.canDrawOverlays(getApplication())) {
-            container.overlayCoordinator.showHudPill()
-        } else {
-            container.overlayCoordinator.hideHudPill()
-        }
+        container.syncHudPillVisibility()
     }
 
     fun setOrientation(orientation: BoardOrientation) {
@@ -263,9 +293,12 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
         machine.updateConfig(transform)
     }
 
+    fun shutdownAll() {
+        container.shutdownAll()
+    }
+
     fun emergencyStop() {
-        machine.emergencyAbort()
-        container.stopCaptureAndPipeline()
+        container.shutdownAll()
     }
 
     fun updateActivitySwatchBounds(rect: ScreenRect) {

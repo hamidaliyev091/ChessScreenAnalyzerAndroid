@@ -31,6 +31,7 @@ class CaptureConsentAndServiceTest {
         CaptureServiceRegistry.pipeline = null
         CaptureServiceRegistry.stateMachine = null
         CaptureServiceRegistry.overlayController = null
+        CaptureServiceRegistry.onShutdownAll = null
     }
 
     @Test
@@ -77,30 +78,31 @@ class CaptureConsentAndServiceTest {
         assertNotNull(builtNotif)
         assertTrue(builtNotif.actions.size >= 2)
         assertEquals("Pause", builtNotif.actions[0].title.toString())
-        assertEquals("Emergency Stop", builtNotif.actions[1].title.toString())
+        assertEquals("Stop & Exit", builtNotif.actions[1].title.toString())
     }
 
     @Test
     @Config(sdk = [34])
-    fun `notification actions toggle pause and trigger emergency abort`() = kotlinx.coroutines.test.runTest {
+    fun `notification actions toggle pause, trigger emergency abort, and shutdownAll safely`() = kotlinx.coroutines.test.runTest {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val sm = AnalysisStateMachine(initialConfig = ChessConfig(requireArm = false))
         CaptureServiceRegistry.stateMachine = sm
 
         val service = Robolectric.buildService(CaptureForegroundService::class.java).create().get()
+        // Toggle pause action when not yet started as FGS must not crash
         service.onStartCommand(CaptureForegroundService.createTogglePauseIntent(ctx), 0, 1)
         sm.processPendingCommands()
         assertTrue(sm.telemetry.value.paused)
         assertEquals(MachineState.PAUSED, sm.state.value)
-        val nm = ctx.getSystemService(android.app.NotificationManager::class.java)
-        val updatedNotif = shadowOf(nm).getNotification(CaptureForegroundService.NOTIFICATION_ID)
-        assertNotNull(updatedNotif)
-        assertEquals("Resume", updatedNotif.actions[0].title.toString())
-        assertEquals("Emergency Stop", updatedNotif.actions[1].title.toString())
 
-        service.onStartCommand(CaptureForegroundService.createEmergencyStopIntent(ctx), 0, 2)
-        sm.processPendingCommands()
-        assertFalse(sm.telemetry.value.autoclickArmed)
+        val builtAfterPause = service.buildNotification(isPaused = true)
+        assertEquals("Resume", builtAfterPause.actions[0].title.toString())
+        assertEquals("Stop & Exit", builtAfterPause.actions[1].title.toString())
+
+        var shutdownInvoked = false
+        CaptureServiceRegistry.onShutdownAll = { shutdownInvoked = true }
+        service.onStartCommand(CaptureForegroundService.createShutdownAllIntent(ctx), 0, 2)
+        assertTrue(shutdownInvoked)
         assertTrue(shadowOf(service).isStoppedBySelf)
     }
 }

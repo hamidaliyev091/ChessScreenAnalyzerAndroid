@@ -2,6 +2,7 @@ package com.chessscreenanalyzer.android.core.controller
 
 import com.chessscreenanalyzer.android.core.chess.ChessBoard
 import com.chessscreenanalyzer.android.core.chess.FenValidator
+import com.chessscreenanalyzer.android.core.controller.RegionSelectorPort
 import com.chessscreenanalyzer.android.core.model.AnalysisLine
 import com.chessscreenanalyzer.android.core.model.AnalysisResult
 import com.chessscreenanalyzer.android.core.model.AppMode
@@ -197,10 +198,12 @@ class AnalysisStateMachineTest {
         override var isCrashed: Boolean = false
         override var engineName: String = "FakeStockfish"
         var analyseCalls = 0
+        var startCalls = 0
         var restartCalls = 0
         var cancelCalls = 0
 
         override suspend fun start() {
+            startCalls++
             isRunning = true
         }
 
@@ -1147,9 +1150,122 @@ class AnalysisStateMachineTest {
         assertEquals(MachineState.CALIBRATE, sm.state.value)
         assertEquals(TEST_REGION, sm.boardRegion.value)
 
-        // Without region, INIT goes to REGION_SELECT
+        // Without region, INIT goes to IDLE and NEVER auto-opens REGION_SELECT
         val smNoRegion = AnalysisStateMachine(frameSource = frameSrc, trackerPort = tracker)
         smNoRegion.stepOnce()
-        assertEquals(MachineState.REGION_SELECT, smNoRegion.state.value)
+        assertEquals(MachineState.IDLE, smNoRegion.state.value)
+    }
+
+    @Test
+    fun `startup without region or without active capture stays IDLE and never opens region selector`() = runTest {
+        var selectCalls = 0
+        val spySelector = object : RegionSelectorPort {
+            override suspend fun selectRegion(): ScreenRect? {
+                selectCalls++
+                return TEST_REGION
+            }
+        }
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame()).apply {
+            captureActive.value = false
+        }
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            regionSelector = spySelector,
+            trackerPort = ScriptedTracker().apply { enqueueFen(START_FEN) },
+        )
+
+        repeat(5) { sm.stepOnce() }
+        assertEquals(0, selectCalls)
+        assertEquals(MachineState.IDLE, sm.state.value)
+
+        // Even when capture becomes active with no region, still never auto-opens selector
+        frameSrc.captureActive.value = true
+        val smActiveNoRegion = AnalysisStateMachine(
+            frameSource = frameSrc,
+            regionSelector = spySelector,
+            trackerPort = ScriptedTracker(),
+        )
+        repeat(5) { smActiveNoRegion.stepOnce() }
+        assertEquals(0, selectCalls)
+        assertEquals(MachineState.IDLE, smActiveNoRegion.state.value)
+    }
+
+    @Test
+    fun `explicit requestRegionSelect is one-shot and cancel never reopens selector`() = runTest {
+        var selectCalls = 0
+        val cancelSelector = object : RegionSelectorPort {
+            override suspend fun selectRegion(): ScreenRect? {
+                selectCalls++
+                return null
+            }
+        }
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame())
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            regionSelector = cancelSelector,
+            trackerPort = ScriptedTracker(),
+        )
+
+        sm.stepOnce() // INIT -> IDLE
+        assertEquals(0, selectCalls)
+
+        sm.requestRegionSelect()
+        sm.stepOnce() // processes RequestRegionSelect -> REGION_SELECT -> calls selectRegion() once -> returns null -> IDLE
+        assertEquals(1, selectCalls)
+        assertEquals(MachineState.IDLE, sm.state.value)
+
+        // Subsequent steps never re-trigger region selector
+        repeat(5) { sm.stepOnce() }
+        assertEquals(1, selectCalls)
+        assertEquals(MachineState.IDLE, sm.state.value)
+    }
+
+    @Test
+    fun `autoDetect, resync, and calibrate without active capture stay IDLE and never loop`() = runTest {
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame()).apply {
+            captureActive.value = false
+        }
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            trackerPort = ScriptedTracker().apply { enqueueFen(START_FEN) },
+            initialRegion = TEST_REGION,
+        )
+
+        sm.stepOnce() // INIT -> IDLE (not CALIBRATE!)
+        assertEquals(MachineState.IDLE, sm.state.value)
+
+        sm.autoDetectBoard()
+        sm.processPendingCommands()
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertTrue(sm.telemetry.value.statusMessage.contains("Capture", ignoreCase = true))
+
+        sm.resync()
+        sm.processPendingCommands()
+        assertEquals(MachineState.IDLE, sm.state.value)
+    }
+
+    @Test
+    fun `onCaptureStarted transitions IDLE with saved region into CALIBRATE`() = runTest {
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame()).apply {
+            captureActive.value = false
+        }
+        val engine = FakeEnginePort().apply { isRunning = false }
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            trackerPort = ScriptedTracker().apply { enqueueFen(START_FEN) },
+            enginePort = engine,
+            initialRegion = TEST_REGION,
+        )
+
+        sm.stepOnce() // INIT -> IDLE
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertEquals(0, engine.startCalls)
+
+        frameSrc.captureActive.value = true
+        sm.onCaptureStarted()
+        sm.processPendingCommands()
+        assertEquals(MachineState.CALIBRATE, sm.state.value)
+        assertEquals(1, engine.startCalls)
+        assertTrue(engine.isRunning)
     }
 }

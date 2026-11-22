@@ -129,6 +129,7 @@ class AnalysisStateMachine(
         data class ForceAppSwitchDisarm(val packageName: String) : FsmCommand
         data class DisplayGeometryChanged(val newBounds: ScreenRect) : FsmCommand
         data object ProjectionStopped : FsmCommand
+        data object CaptureStarted : FsmCommand
     }
 
     private val commandQueue = ConcurrentLinkedQueue<FsmCommand>()
@@ -140,6 +141,7 @@ class AnalysisStateMachine(
     private var parentScope: CoroutineScope? = null
     private var fallbackAnalysisScope: CoroutineScope? = null
     private val stopRequested = AtomicBoolean(false)
+    private val regionSelectInFlight = AtomicBoolean(false)
     private var prefsLoaded = false
     private var configExplicitlyModified = false
     private var regionExplicitlyModified = false
@@ -234,13 +236,42 @@ class AnalysisStateMachine(
 
     fun stopLoop() {
         stopRequested.set(true)
+        autoclickArmed = false
+        paused = false
+        autoplayLocked = false
+        executeOnAnalysisReady = false
+        verifyRetries = 0
+        detectionFailures = 0
+        pendingFen = null
+        pendingCount = 0
+        expectedFen = null
+        pendingPromotionMove = null
+        promoSlotRetries = 0
+        retryPromoSlotOnly = false
+        synchronized(safetyLock) {
+            armedTargetPackage = null
+        }
+        moveDispatcher?.setArmed(false)
         cancelAnalysis()
         synchronized(loopLock) {
             loopJob?.cancel()
             loopJob = null
         }
         clearOverlay()
+        currentState = MachineState.IDLE
+        _state.value = MachineState.IDLE
+        statusMessage = "Stopped"
+        emitTelemetry(force = true)
         wake()
+    }
+
+    suspend fun stopEngine() {
+        runCatching { enginePort?.stop() }
+        emitTelemetry(force = true)
+    }
+
+    fun onCaptureStarted() {
+        enqueue(FsmCommand.CaptureStarted)
     }
 
     fun togglePause() {
@@ -414,7 +445,9 @@ class AnalysisStateMachine(
     private suspend fun runLoopInternal() {
         appendLog("INFO", "State machine loop starting")
         loadPersistedStateIfNeeded()
-        ensureEngineStarted()
+        if (isCaptureActive()) {
+            ensureEngineStarted()
+        }
         emitTelemetry(force = true)
 
         try {
@@ -524,6 +557,7 @@ class AnalysisStateMachine(
             is FsmCommand.ForceAppSwitchDisarm -> handleForceAppSwitchDisarm(cmd.packageName)
             is FsmCommand.DisplayGeometryChanged -> handleDisplayGeometryInternal(cmd.newBounds)
             is FsmCommand.ProjectionStopped -> handleProjectionStoppedInternal()
+            is FsmCommand.CaptureStarted -> handleCaptureStartedInternal()
         }
     }
 
@@ -661,6 +695,9 @@ class AnalysisStateMachine(
     }
 
     private fun enterRegionSelect() {
+        if (regionSelectInFlight.get() || currentState == MachineState.REGION_SELECT) {
+            return
+        }
         paused = false
         autoplayLocked = false
         verifyRetries = 0
@@ -687,9 +724,34 @@ class AnalysisStateMachine(
         frameChangeDetector.reset()
         overlayController?.flashBoardLocked(rect, 1200L)
         reportStatus("Board region saved (${rect.width}×${rect.height} px)")
-        transitionTo(MachineState.CALIBRATE)
+        if (!isCaptureActive()) {
+            transitionTo(MachineState.IDLE)
+        } else if (!attemptImmediateCalibrationOnLiveFrame(rect)) {
+            transitionTo(MachineState.CALIBRATE)
+        }
         emitTelemetry(force = true)
     }
+
+    private suspend fun handleCaptureStartedInternal() {
+        ensureEngineStarted()
+        paused = false
+        autoplayLocked = false
+        detectionFailures = 0
+        lowConfWarningActive = false
+        frameChangeDetector.reset()
+        val region = _boardRegion.value
+        if (region != null && region.isValid) {
+            effectiveTracker?.resetCalibration()
+            reportStatus("Capture started — calibrating board")
+            transitionTo(MachineState.CALIBRATE)
+        } else {
+            reportStatus("Capture active — tap Auto-Detect or Select Region")
+            transitionTo(MachineState.IDLE)
+        }
+        emitTelemetry(force = true)
+    }
+
+    private fun isCaptureActive(): Boolean = frameSource?.captureActive?.value == true
 
     private fun handleForegroundPackageInternal(pkg: String?) {
         if (pkg == null) return
@@ -781,12 +843,21 @@ class AnalysisStateMachine(
 
     private fun handleInit() {
         val region = _boardRegion.value
-        if (region != null && region.isValid) {
-            appendLog("INFO", "State INIT -> CALIBRATE with region=$region")
-            transitionTo(MachineState.CALIBRATE)
-        } else {
-            appendLog("INFO", "State INIT -> REGION_SELECT (no region)")
-            transitionTo(MachineState.REGION_SELECT)
+        when {
+            !isCaptureActive() -> {
+                appendLog("INFO", "State INIT -> IDLE (Screen Capture inactive)")
+                reportStatus("Idle — tap Start Capture to begin")
+                transitionTo(MachineState.IDLE)
+            }
+            region != null && region.isValid -> {
+                appendLog("INFO", "State INIT -> CALIBRATE with region=$region")
+                transitionTo(MachineState.CALIBRATE)
+            }
+            else -> {
+                appendLog("INFO", "State INIT -> IDLE (awaiting Auto-Detect or Select Region)")
+                reportStatus("Capture active — tap Auto-Detect or Select Region")
+                transitionTo(MachineState.IDLE)
+            }
         }
     }
 
@@ -797,6 +868,10 @@ class AnalysisStateMachine(
 
     private suspend fun handleRegionSelect() {
         appendLog("INFO", "State: REGION_SELECT")
+        if (!regionSelectInFlight.compareAndSet(false, true)) {
+            transitionTo(MachineState.IDLE)
+            return
+        }
         val wasOverlayVisible = overlayVisible
         if (wasOverlayVisible) {
             overlayController?.setOverlayVisible(false)
@@ -805,6 +880,7 @@ class AnalysisStateMachine(
         val selected = try {
             regionSelector?.selectRegion()
         } finally {
+            regionSelectInFlight.set(false)
             if (wasOverlayVisible && currentState == MachineState.REGION_SELECT) {
                 overlayController?.setOverlayVisible(true)
             }
@@ -816,15 +892,12 @@ class AnalysisStateMachine(
 
         if (selected == null || !selected.isValid) {
             appendLog("INFO", "Region selection cancelled or unavailable")
-            if (_boardRegion.value == null) {
-                sleepInterruptible(1000L)
-            } else {
-                transitionTo(MachineState.IDLE)
-            }
+            reportStatus("Region selection cancelled")
+            transitionTo(MachineState.IDLE)
             return
         }
 
-        val refined = maybeRefineManualRegion(selected)
+        val refined = if (isCaptureActive()) maybeRefineManualRegion(selected) else selected
         saveRegionInternal(refined)
         detectionFailures = 0
         lastAutoclickedFen = null
@@ -832,7 +905,13 @@ class AnalysisStateMachine(
         frameChangeDetector.reset()
         overlayController?.flashBoardLocked(refined, 1200L)
         reportStatus("Board region saved (${refined.width}×${refined.height} px)")
-        transitionTo(MachineState.CALIBRATE)
+        if (!isCaptureActive()) {
+            transitionTo(MachineState.IDLE)
+            return
+        }
+        if (!attemptImmediateCalibrationOnLiveFrame(refined)) {
+            transitionTo(MachineState.CALIBRATE)
+        }
     }
 
     private suspend fun maybeRefineManualRegion(rect: ScreenRect): ScreenRect {
@@ -856,6 +935,12 @@ class AnalysisStateMachine(
     }
 
     private suspend fun runAutoDetectBoard(excludeRects: List<ScreenRect>) {
+        if (!isCaptureActive()) {
+            appendLog("WARN", "Auto-detect ignored — Screen Capture is inactive")
+            reportStatus("Start Screen Capture first")
+            emitTelemetry(force = true)
+            return
+        }
         appendLog("INFO", "Running automatic board detection...")
         reportStatus("Auto-detecting chessboard...")
 
@@ -912,7 +997,9 @@ class AnalysisStateMachine(
         frameChangeDetector.reset()
         cancelAnalysis()
         clearOverlay()
-        transitionTo(MachineState.CALIBRATE)
+        if (!attemptImmediateCalibrationOnLiveFrame(physRect)) {
+            transitionTo(MachineState.CALIBRATE)
+        }
         emitTelemetry(force = true)
     }
 
@@ -935,9 +1022,15 @@ class AnalysisStateMachine(
         val region = _boardRegion.value
         overlayController?.setWarning(null, region)
 
+        if (!isCaptureActive()) {
+            reportStatus("Start Screen Capture first")
+            transitionTo(MachineState.IDLE)
+            return
+        }
+
         if (region == null || !region.isValid) {
-            reportStatus("No region set — select board region")
-            transitionTo(MachineState.REGION_SELECT)
+            reportStatus("No board region set — tap Auto-Detect or Select Region")
+            transitionTo(MachineState.IDLE)
             return
         }
 
@@ -966,10 +1059,57 @@ class AnalysisStateMachine(
         transitionTo(MachineState.CALIBRATE)
     }
 
+    private suspend fun attemptImmediateCalibrationOnLiveFrame(region: ScreenRect): Boolean {
+        val tracker = effectiveTracker ?: return false
+        val frame = captureCleanFrame(allowTempHide = overlayVisible) ?: return false
+        val fen = frame.use { f ->
+            recordFpsTick()
+            val detected = tracker.detect(f, region)
+            if (detected != null) {
+                frameChangeDetector.evaluate(
+                    rgba = f.buffer,
+                    imgWidth = f.width,
+                    imgHeight = f.height,
+                    rowStride = f.rowStride,
+                    pixelStride = f.pixelStride,
+                    boardRect = region,
+                    sourceIsBgr = f.isBgr,
+                )
+            }
+            detected
+        } ?: return false
+
+        appendLog("INFO", "Immediate calibration detected: $fen")
+        lastStableFen = fen
+        lastBaseFen = fen
+        detectionFailures = 0
+        if (config.orientation == BoardOrientation.AUTO) {
+            val detOrient = tracker.resolvedOrientation
+            if (detOrient == BoardOrientation.WHITE_BOTTOM || detOrient == BoardOrientation.BLACK_BOTTOM) {
+                updateResolvedOrientation(detOrient)
+            }
+        }
+        val isOver = checkGameOver(fen)
+        reportStatus("Calibration successful")
+        emitTelemetry(force = true)
+        if (!isOver && fenTurn(fen) == ourColor) {
+            transitionTo(MachineState.DETECTED_MOVE)
+        } else {
+            transitionTo(MachineState.IDLE)
+        }
+        return true
+    }
+
     private suspend fun handleCalibrate() {
+        if (!isCaptureActive()) {
+            reportStatus("Screen Capture inactive — tap Start Capture")
+            transitionTo(MachineState.IDLE)
+            return
+        }
         val region = _boardRegion.value
         if (region == null || !region.isValid) {
-            transitionTo(MachineState.REGION_SELECT)
+            reportStatus("No board region set — tap Auto-Detect or Select Region")
+            transitionTo(MachineState.IDLE)
             return
         }
         val tracker = effectiveTracker
@@ -1027,14 +1167,20 @@ class AnalysisStateMachine(
     }
 
     private suspend fun handleCalibrateFailure() {
+        if (!isCaptureActive()) {
+            detectionFailures = 0
+            reportStatus("Screen Capture inactive — tap Start Capture")
+            transitionTo(MachineState.IDLE)
+            return
+        }
         detectionFailures++
         if (detectionFailures == 3) {
             reportStatus("No chessboard detected in selected region — click Select Region or Auto-Detect")
         } else if (detectionFailures >= CALIBRATE_MAX_FAILURES) {
             detectionFailures = 0
             if (_boardRegion.value == null) {
-                reportStatus("Calibration failed")
-                transitionTo(MachineState.REGION_SELECT)
+                reportStatus("Calibration failed — tap Auto-Detect or Select Region")
+                transitionTo(MachineState.IDLE)
                 return
             }
             reportStatus("Waiting for game start in selected region — select region or auto-detect if board moved")
@@ -1046,7 +1192,8 @@ class AnalysisStateMachine(
         val tracker = effectiveTracker
         val region = _boardRegion.value
         val pollMs = computePollIntervalMs()
-        if (tracker == null || region == null || !region.isValid) {
+        if (!isCaptureActive() || tracker == null || region == null || !region.isValid) {
+            emitTelemetry()
             sleepInterruptible(pollMs)
             return
         }
@@ -1991,6 +2138,10 @@ class AnalysisStateMachine(
                 }
 
                 if (!engine.isRunning) {
+                    ensureEngineStarted()
+                }
+
+                if (!engine.isRunning) {
                     appendLog("WARN", "Engine unavailable – skipping analysis")
                     synchronized(analysisLock) {
                         if (gen == analysisGeneration.get()) {
@@ -2061,6 +2212,7 @@ class AnalysisStateMachine(
     }
 
     private suspend fun captureCleanFrame(allowTempHide: Boolean): CapturedFrame? {
+        if (!isCaptureActive()) return null
         val src = frameSource ?: return null
         val overlay = overlayController
         val mustHide = allowTempHide &&
@@ -2069,7 +2221,7 @@ class AnalysisStateMachine(
             overlay.flagSecureMode.value != FlagSecureMode.PASS_THROUGH
 
         if (!mustHide) {
-            return src.acquireLatestFrame()
+            return src.acquireLatestFrame() ?: src.acquireNextNonNullFrame(FIRST_FRAME_WAIT_MS)
         }
 
         overlay.setOverlayTemporarilyHidden(hidden = true, waitSentinelCheck = true)
@@ -2251,6 +2403,7 @@ class AnalysisStateMachine(
         const val ANALYZING_POLL_MS = 100L
         const val PERIODIC_PEEK_INTERVAL_MS = 1_000L
         const val TEMP_HIDE_FRAME_TIMEOUT_MS = 350L
+        const val FIRST_FRAME_WAIT_MS = 600L
         const val TELEMETRY_THROTTLE_MS = 250L
         const val DEFAULT_OWN_PACKAGE = "com.chessscreenanalyzer.android"
 

@@ -1,12 +1,16 @@
 package com.chessscreenanalyzer.android
 
+import android.os.Looper
+import android.provider.Settings
 import com.chessscreenanalyzer.android.core.engine.ThermalGovernor
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.FlagSecureMode
+import com.chessscreenanalyzer.android.core.model.MachineState
 import com.chessscreenanalyzer.android.core.model.OemFamily
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import com.chessscreenanalyzer.android.core.model.TelemetrySnapshot
+import com.chessscreenanalyzer.android.di.AppContainer
 import com.chessscreenanalyzer.android.platform.OemGuidanceProvider
 import com.chessscreenanalyzer.android.platform.OverlayControllerBridge
 import com.chessscreenanalyzer.android.service.overlay.OverlayCoordinator
@@ -18,7 +22,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSettings
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -80,5 +86,36 @@ class OemGuidanceAndUiStateTest {
         assertFalse(coordinator.currentOcclusionStrokes(region).isEmpty())
         bridge.clearOverlay()
         coordinator.destroy()
+    }
+
+    @Test
+    fun `AppContainer hides HUD pill in own app foreground, requires capture to show HUD, and shutdownAll cleans up`() {
+        val ctx = RuntimeEnvironment.getApplication()
+        ShadowSettings.setCanDrawOverlays(true)
+        val container = AppContainer(ctx)
+
+        // With overlay permission granted BEFORE capture starts -> HUD stays hidden!
+        container.setAppInForeground(false)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse("HUD must stay hidden when captureActive=false", container.overlayCoordinator.hudVisible.value)
+
+        // Start capture while app is in foreground -> HUD still hidden so it doesn't cover Copy FEN
+        container.setAppInForeground(true)
+        container.capturePipeline.startWithHandlesForTest(ScreenRect(0, 0, 1080, 2400))
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse("HUD must stay hidden while MainActivity is in foreground", container.overlayCoordinator.hudVisible.value)
+
+        // Switch away to chess app -> HUD attaches automatically
+        container.setAppInForeground(false)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("HUD should appear when switched away and capture active", container.overlayCoordinator.hudVisible.value)
+
+        // Full Stop & Exit teardown
+        container.shutdownAll()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(container.overlayCoordinator.hudVisible.value)
+        assertFalse(container.capturePipeline.captureActive.value)
+        assertFalse(container.stateMachine.telemetry.value.autoclickArmed)
+        assertEquals(MachineState.IDLE, container.stateMachine.state.value)
     }
 }

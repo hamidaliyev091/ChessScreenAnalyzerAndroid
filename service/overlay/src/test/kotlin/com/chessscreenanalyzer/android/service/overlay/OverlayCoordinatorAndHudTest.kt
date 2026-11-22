@@ -7,6 +7,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.test.core.app.ApplicationProvider
 import com.chessscreenanalyzer.android.core.model.AnalysisLine
@@ -15,6 +16,11 @@ import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.FlagSecureMode
 import com.chessscreenanalyzer.android.core.model.MachineState
 import com.chessscreenanalyzer.android.core.model.ScreenRect
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -64,9 +70,11 @@ class OverlayCoordinatorAndHudTest {
 
         var pausedClicked = false
         var detectClicked = false
+        var regionClicked = false
         var armClicked = false
         var sideClicked = false
         var stopClicked = false
+        var closeAllClicked = false
 
         val lp = OverlayWindowManager.createHudPillParams(200, 900, flagSecure = false)
         val hud = FloatingHudPillView(
@@ -77,9 +85,11 @@ class OverlayCoordinatorAndHudTest {
             callbacks = HudActionCallbacks(
                 onTogglePause = { pausedClicked = true },
                 onAutoDetect = { detectClicked = true },
+                onSelectRegion = { regionClicked = true },
                 onToggleArm = { armClicked = true },
                 onCycleOrientation = { sideClicked = true },
-                onEmergencyStop = { stopClicked = true },
+                onStopCapture = { stopClicked = true },
+                onCloseAll = { closeAllClicked = true },
             ),
         )
 
@@ -89,10 +99,12 @@ class OverlayCoordinatorAndHudTest {
 
         hud.performStartPauseClick()
         hud.performAutoDetectClick()
+        hud.performRegionClick()
         hud.performArmClick()
         hud.performSideClick()
         hud.performStopClick()
-        assertTrue(pausedClicked && detectClicked && armClicked && sideClicked && stopClicked)
+        hud.performCloseAllClick()
+        assertTrue(pausedClicked && detectClicked && regionClicked && armClicked && sideClicked && stopClicked && closeAllClicked)
 
         // Verify repositionOutsideBoard geometry keeps pill cleanly outside locked boardRegion
         val moved = FloatingHudPillView.computeNonOverlappingPosition(
@@ -149,6 +161,24 @@ class OverlayCoordinatorAndHudTest {
         )
         cancelSelector.cancelSelection()
         assertNull(cancelledResult)
+
+        var topCancelledResult: ScreenRect? = ScreenRect(0, 0, 10, 10)
+        val topCancelSelector = RegionSelectorOverlayView(
+            context = context,
+            displayBounds = display,
+            onResult = { topCancelledResult = it },
+        )
+        topCancelSelector.performTopCancelClick()
+        assertNull(topCancelledResult)
+
+        var backResult: ScreenRect? = ScreenRect(0, 0, 10, 10)
+        val backSelector = RegionSelectorOverlayView(
+            context = context,
+            displayBounds = display,
+            onResult = { backResult = it },
+        )
+        assertTrue(backSelector.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK)))
+        assertNull(backResult)
     }
 
     @Test
@@ -194,6 +224,38 @@ class OverlayCoordinatorAndHudTest {
         coordinator.clearOverlay()
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertNull(coordinator.getCurrentRenderState().fromSq)
+        assertFalse(coordinator.isRegionSelectorShowing)
+        coordinator.destroy()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    fun `OverlayCoordinator rejects re-entrant selectRegion while selector is already showing`() {
+        val coordinator = OverlayCoordinator(
+            context = context,
+            canDrawOverlaysProvider = { true },
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val first = scope.launch { coordinator.selectRegion() }
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(coordinator.isRegionSelectorShowing)
+
+        // Duplicate call must immediately return null without replacing open selector
+        var dupDone = false
+        var dupResult: ScreenRect? = null
+        scope.launch {
+            dupResult = coordinator.selectRegion()
+            dupDone = true
+        }
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(dupDone)
+        assertNull(dupResult)
+        assertTrue(coordinator.isRegionSelectorShowing)
+
+        first.cancel()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(coordinator.isRegionSelectorShowing)
+        scope.cancel()
         coordinator.destroy()
         Shadows.shadowOf(Looper.getMainLooper()).idle()
     }

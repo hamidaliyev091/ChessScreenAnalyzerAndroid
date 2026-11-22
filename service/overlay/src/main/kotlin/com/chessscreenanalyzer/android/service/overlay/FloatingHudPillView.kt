@@ -24,8 +24,11 @@ import kotlin.math.roundToInt
 data class HudActionCallbacks(
     val onTogglePause: () -> Unit = {},
     val onAutoDetect: () -> Unit = {},
+    val onSelectRegion: () -> Unit = {},
     val onToggleArm: () -> Unit = {},
     val onCycleOrientation: () -> Unit = {},
+    val onStopCapture: () -> Unit = {},
+    val onCloseAll: () -> Unit = {},
     val onEmergencyStop: () -> Unit = {},
 )
 
@@ -74,10 +77,11 @@ class FloatingHudPillView(
 
     private val startPauseBtn: TextView
     private val autoDetectBtn: TextView
+    private val regionBtn: TextView
     private val armBtn: TextView
     private val sideBtn: TextView
     private val stopBtn: TextView
-    private val collapseBtn: TextView
+    private val closeBtn: TextView
 
     private var downRawX = 0f
     private var downRawY = 0f
@@ -145,6 +149,16 @@ class FloatingHudPillView(
         }
         autoDetectBtn = makeActionChip("Detect", COLOR_CHIP_BG, COLOR_SKY) {
             callbacks.onAutoDetect()
+        }.apply {
+            setOnLongClickListener {
+                setExpanded(false)
+                callbacks.onSelectRegion()
+                true
+            }
+        }
+        regionBtn = makeActionChip("Region", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+            setExpanded(false)
+            callbacks.onSelectRegion()
         }
         armBtn = makeActionChip("Arm", COLOR_CHIP_BG, COLOR_TEXT_SECONDARY) {
             callbacks.onToggleArm()
@@ -153,18 +167,20 @@ class FloatingHudPillView(
             callbacks.onCycleOrientation()
         }
         stopBtn = makeActionChip("STOP", COLOR_STOP_BG, COLOR_CRIMSON_SOFT) {
+            callbacks.onStopCapture()
             callbacks.onEmergencyStop()
         }
-        collapseBtn = makeActionChip("✕", COLOR_CHIP_BG, COLOR_TEXT_SECONDARY) {
-            setExpanded(false)
+        closeBtn = makeActionChip("✕", COLOR_STOP_BG, COLOR_CRIMSON_SOFT) {
+            callbacks.onCloseAll()
         }
 
         expandedRow.addView(startPauseBtn)
         expandedRow.addView(autoDetectBtn)
+        expandedRow.addView(regionBtn)
         expandedRow.addView(armBtn)
         expandedRow.addView(sideBtn)
         expandedRow.addView(stopBtn)
-        expandedRow.addView(collapseBtn)
+        expandedRow.addView(closeBtn)
         addView(expandedRow)
 
         addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -243,9 +259,14 @@ class FloatingHudPillView(
     /** Public button accessors for UI interactions and Robolectric tests. */
     fun performStartPauseClick() = callbacks.onTogglePause()
     fun performAutoDetectClick() = callbacks.onAutoDetect()
+    fun performRegionClick() = callbacks.onSelectRegion()
     fun performArmClick() = callbacks.onToggleArm()
     fun performSideClick() = callbacks.onCycleOrientation()
-    fun performStopClick() = callbacks.onEmergencyStop()
+    fun performStopClick() {
+        callbacks.onStopCapture()
+        callbacks.onEmergencyStop()
+    }
+    fun performCloseAllClick() = callbacks.onCloseAll()
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {

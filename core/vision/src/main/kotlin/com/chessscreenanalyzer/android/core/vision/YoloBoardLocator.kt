@@ -189,8 +189,11 @@ class YoloBoardLocator(
         var bestRank = -1.0f
 
         for ((rawBox, yoloConf) in candidates) {
-            var box = rawBox
-            if (abs(box.width - box.height) > max(6, round(0.025 * max(box.width, box.height)).toInt())) {
+            var box = SobelBoardSnapper.clampToImage(rawBox, imgWidth, imgHeight)
+            val touchesHorizontalEdges = box.left <= 4 && box.right >= imgWidth - 4
+            if (touchesHorizontalEdges ||
+                abs(box.width - box.height) > max(6, round(0.025 * max(box.width, box.height)).toInt())
+            ) {
                 val snapped = SobelBoardSnapper.snapSquareBoard(
                     rgba = rgba,
                     imgWidth = imgWidth,
@@ -201,25 +204,28 @@ class YoloBoardLocator(
                     effMin = minBoardSize,
                     sourceIsBgr = sourceIsBgr,
                 )
-                if (SobelBoardSnapper.boxIoU(box, snapped) >= 0.85f &&
+                val minIoU = if (touchesHorizontalEdges) 0.80f else 0.85f
+                if (SobelBoardSnapper.boxIoU(box, snapped) >= minIoU &&
                     !SobelBoardSnapper.overlapsExcluded(snapped, excludeRects)
                 ) {
-                    box = snapped
+                    box = SobelBoardSnapper.clampToImage(snapped, imgWidth, imgHeight)
                 }
             }
 
             var rank = yoloConf
             if (reader != null && reader.isReady()) {
-                val read = reader.readBoard(
-                    rgba = rgba,
-                    imgWidth = imgWidth,
-                    imgHeight = imgHeight,
-                    rowStride = rowStride,
-                    pixelStride = pixelStride,
-                    cropRect = box,
-                    orientation = BoardOrientation.AUTO,
-                    sourceIsBgr = sourceIsBgr,
-                ) ?: continue
+                val read = runCatching {
+                    reader.readBoard(
+                        rgba = rgba,
+                        imgWidth = imgWidth,
+                        imgHeight = imgHeight,
+                        rowStride = rowStride,
+                        pixelStride = pixelStride,
+                        cropRect = box,
+                        orientation = BoardOrientation.AUTO,
+                        sourceIsBgr = sourceIsBgr,
+                    )
+                }.getOrNull() ?: continue
                 val validPl = FenValidator.validatePlacement(read.pieceChars).isValid
                 if (!validPl && read.meanConfidence < 0.70f) continue
                 rank = yoloConf * (0.45f + 0.55f * read.meanConfidence) + (if (validPl) 0.25f else 0.0f)

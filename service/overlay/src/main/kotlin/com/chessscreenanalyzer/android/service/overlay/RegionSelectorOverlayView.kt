@@ -48,6 +48,7 @@ class RegionSelectorOverlayView(
     private var finished = false
 
     private val drawCanvasView: SelectorCanvasView
+    private val topCancelBtn: TextView
     private val dockContainer: LinearLayout
     private val snapBtn: TextView
     private val cancelBtn: TextView
@@ -104,6 +105,18 @@ class RegionSelectorOverlayView(
         }
         addView(dockContainer, dockLp)
 
+        topCancelBtn = makeDockButton("Cancel (✕)", Color.rgb(68, 22, 31), Color.rgb(253, 164, 175)) {
+            finishWith(null)
+        }.apply {
+            elevation = dp(8f).toFloat()
+        }
+        val topCancelLp = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.TOP or Gravity.END
+            topMargin = dp(48f)
+            marginEnd = dp(16f)
+        }
+        addView(topCancelBtn, topCancelLp)
+
         initialSelection?.let { initRect ->
             val (ox, oy) = OverlayWindowManager.computeLocationOffset(this)
             selectionLocal = RectF(
@@ -137,6 +150,15 @@ class RegionSelectorOverlayView(
 
     fun cancelSelection() {
         finishWith(null)
+    }
+
+    fun performTopCancelClick() {
+        topCancelBtn.performClick()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        requestFocus()
     }
 
     fun setSelectionForTest(physicalRect: ScreenRect) {

@@ -68,6 +68,25 @@ class OrtSessionIntegrationTest {
             assertTrue("Expected detected board IoU > 0.85, got $iou", iou > 0.85f)
             // Verify YOLO session was immediately unloaded right after locateBoard()
             assertEquals("", manager.activeYoloProvider)
+
+            // 3. Synthetic 1440x3168 portrait full-width edge-to-edge board (x = 0..1440)
+            val portraitBoard = ScreenRect(0, 864, 1440, 1440)
+            val portraitScene = renderSceneWithCheckerboardRgba(1440, 3168, portraitBoard)
+            val portraitDetected = locator.locateBoard(
+                rgba = portraitScene,
+                imgWidth = 1440,
+                imgHeight = 3168,
+                rowStride = 1440 * 4,
+                pixelStride = 4,
+                reader = reader,
+            )
+            assertNotNull("YOLO should detect 1440x3168 edge-to-edge portrait board", portraitDetected)
+            val pRect = portraitDetected!!.rect
+            assertTrue("Portrait rect right must be <= 1440 (got ${pRect.right})", pRect.right <= 1440)
+            assertTrue("Portrait rect left must be >= 0 (got ${pRect.left})", pRect.left >= 0)
+            val pIoU = SobelBoardSnapper.boxIoU(pRect, portraitBoard)
+            assertTrue("Expected 1440x3168 edge-to-edge IoU >= 0.96, got $pIoU ($pRect)", pIoU >= 0.96f)
+            assertEquals("", manager.activeYoloProvider)
         } finally {
             manager.closeAll()
         }

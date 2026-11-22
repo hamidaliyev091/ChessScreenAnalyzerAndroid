@@ -202,6 +202,7 @@ class ScreenCapturePipeline(
     private val bufferPool = ArrayList<SnapshotSlot>(4)
     private var cachedSlot: SnapshotSlot? = null
     private var frameSeq: Long = 0L
+    private var lastReturnedSeq: Long = 0L
 
     private val nullAcquireCountCounter = AtomicLong(0L)
     private val errorCountCounter = AtomicInteger(0)
@@ -270,7 +271,17 @@ class ScreenCapturePipeline(
         projection.registerCallback(callback, handler)
 
         val reader = frameReaderFactory.create(bounds.width, bounds.height, handler)
-        reader.setOnImageAvailableListener { notifyFrameWaiters() }
+        reader.setOnImageAvailableListener {
+            synchronized(pipelineLock) {
+                if (_captureActive.value && cachedSlot == null) {
+                    val cur = frameReader
+                    if (cur != null) {
+                        runCatching { acquireAndCacheLocked(cur) }
+                    }
+                }
+            }
+            notifyFrameWaiters()
+        }
 
         val vd = try {
             virtualDisplayFactory.create(
@@ -322,7 +333,8 @@ class ScreenCapturePipeline(
     }
 
     internal fun onCapturedContentVisibilityChangedCallback(isVisible: Boolean) {
-        if (!isVisible && _captureActive.value) {
+        if (!_captureActive.value) return
+        if (!isVisible) {
             _singleAppDetected.value = true
             stateMachine?.disarmAutoclick()
             stateMachine?.setPaused(true)
@@ -330,6 +342,9 @@ class ScreenCapturePipeline(
                 "Capture hidden or Single-App mode active — grant 'Entire screen'",
                 null,
             )
+        } else if (_singleAppDetected.value) {
+            _singleAppDetected.value = false
+            overlayController?.setWarning(null, null)
         }
     }
 
@@ -351,14 +366,24 @@ class ScreenCapturePipeline(
     /**
      * Starts pipeline with injectable handles for Robolectric / JVM tests without a real [MediaProjection].
      */
-    internal fun startWithHandlesForTest(
+    fun startWithHandlesForTest(
         bounds: ScreenRect = displayMetricsProvider.getPhysicalDisplayBounds(),
         rotation: Int = displayMetricsProvider.getRotation(),
         virtualDisplayHandle: VirtualDisplayHandle? = null,
     ) {
         stopCapture(notifyStateMachine = false)
         val reader = frameReaderFactory.create(bounds.width, bounds.height, null)
-        reader.setOnImageAvailableListener { notifyFrameWaiters() }
+        reader.setOnImageAvailableListener {
+            synchronized(pipelineLock) {
+                if (_captureActive.value && cachedSlot == null) {
+                    val cur = frameReader
+                    if (cur != null) {
+                        runCatching { acquireAndCacheLocked(cur) }
+                    }
+                }
+            }
+            notifyFrameWaiters()
+        }
         synchronized(pipelineLock) {
             frameReader = reader
             virtualDisplay = virtualDisplayHandle
@@ -389,6 +414,7 @@ class ScreenCapturePipeline(
                 oldReader?.close()
                 frameReader = newReader
                 cachedSlot = null
+                lastReturnedSeq = frameSeq
                 bufferPool.clear()
                 currentRotation = newRot
                 _captureBounds.value = newBounds
@@ -433,6 +459,7 @@ class ScreenCapturePipeline(
             captureHandler = null
 
             cachedSlot = null
+            lastReturnedSeq = frameSeq
             bufferPool.clear()
         }
 
@@ -455,11 +482,18 @@ class ScreenCapturePipeline(
                 null
             }
             if (fresh != null) {
+                lastReturnedSeq = fresh.seq
                 wrapSlot(fresh)
             } else {
-                // LTPO 120 Hz VRR static screen: null image is normal — return cached frame cleanly.
-                nullAcquireCountCounter.incrementAndGet()
-                cachedSlot?.let(::wrapSlot)
+                val cached = cachedSlot
+                if (cached != null && cached.seq > lastReturnedSeq) {
+                    lastReturnedSeq = cached.seq
+                    wrapSlot(cached)
+                } else {
+                    // LTPO 120 Hz VRR static screen: null image is normal — return cached frame cleanly.
+                    nullAcquireCountCounter.incrementAndGet()
+                    cached?.let(::wrapSlot)
+                }
             }
         }
     }
@@ -467,8 +501,8 @@ class ScreenCapturePipeline(
     override suspend fun acquireNextNonNullFrame(timeoutMs: Long): CapturedFrame? {
         if (!_captureActive.value) return null
 
-        // Immediate attempt in case an unconsumed image is already queued in ImageReader
-        synchronized(pipelineLock) {
+        // Immediate attempt in case an unconsumed image or pre-cached initial frame is available
+        val seqBefore = synchronized(pipelineLock) {
             val reader = frameReader ?: return null
             val fresh = try {
                 acquireAndCacheLocked(reader)
@@ -477,8 +511,15 @@ class ScreenCapturePipeline(
                 null
             }
             if (fresh != null) {
+                lastReturnedSeq = fresh.seq
                 return wrapSlot(fresh)
             }
+            val unconsumedCached = cachedSlot?.takeIf { it.seq > lastReturnedSeq }
+            if (unconsumedCached != null) {
+                lastReturnedSeq = unconsumedCached.seq
+                return wrapSlot(unconsumedCached)
+            }
+            frameSeq
         }
 
         if (timeoutMs <= 0L) return null
@@ -509,7 +550,13 @@ class ScreenCapturePipeline(
                     null
                 }
                 if (fresh != null) {
+                    lastReturnedSeq = fresh.seq
                     return wrapSlot(fresh)
+                }
+                val listenerCached = cachedSlot?.takeIf { it.seq > seqBefore }
+                if (listenerCached != null) {
+                    lastReturnedSeq = listenerCached.seq
+                    return wrapSlot(listenerCached)
                 }
             }
         }

@@ -32,6 +32,9 @@ object CaptureServiceRegistry {
     var overlayController: OverlayController? = null
 
     @Volatile
+    var onShutdownAll: (() -> Unit)? = null
+
+    @Volatile
     var notificationSmallIconRes: Int = android.R.drawable.ic_menu_camera
 
     @Volatile
@@ -68,6 +71,7 @@ class CaptureForegroundService : Service() {
     }
 
     private val binder = LocalBinder()
+    private var foregroundStarted = false
 
     override fun onCreate() {
         super.onCreate()
@@ -81,18 +85,26 @@ class CaptureForegroundService : Service() {
 
         val stateMachine = CaptureServiceRegistry.stateMachine
         val isPaused = stateMachine?.telemetry?.value?.paused == true
-        // Must ALWAYS invoke startForeground BEFORE getMediaProjection or stopSelf!
-        startForeground(
-            NOTIFICATION_ID,
-            buildNotification(isPaused = isPaused),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-        )
+        val action = intent?.action
 
-        when (intent?.action) {
+        when (action) {
             ACTION_TOGGLE_PAUSE -> {
                 stateMachine?.togglePause()
-                val nextPaused = !(isPaused)
-                updateNotification(isPaused = nextPaused)
+                val nextPaused = !isPaused
+                if (foregroundStarted) {
+                    updateNotification(isPaused = nextPaused)
+                }
+            }
+
+            ACTION_SHUTDOWN_ALL -> {
+                val callback = CaptureServiceRegistry.onShutdownAll
+                if (callback != null) {
+                    callback.invoke()
+                } else {
+                    stateMachine?.emergencyAbort()
+                    CaptureServiceRegistry.pipeline?.stopCapture(notifyStateMachine = false)
+                }
+                stopSelfCleanly()
             }
 
             ACTION_EMERGENCY_STOP -> {
@@ -107,6 +119,14 @@ class CaptureForegroundService : Service() {
             }
 
             ACTION_START_CAPTURE, null -> {
+                // Must ALWAYS invoke startForeground BEFORE getMediaProjection or stopSelf!
+                startForeground(
+                    NOTIFICATION_ID,
+                    buildNotification(isPaused = isPaused),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                )
+                foregroundStarted = true
+
                 val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                     ?: Activity.RESULT_CANCELED
                 val data = intent?.let {
@@ -140,6 +160,8 @@ class CaptureForegroundService : Service() {
 
     override fun onDestroy() {
         CaptureServiceRegistry.pipeline?.stopCapture(notifyStateMachine = false)
+        getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+        foregroundStarted = false
         super.onDestroy()
     }
 
@@ -155,10 +177,10 @@ class CaptureForegroundService : Service() {
             Intent(this, CaptureForegroundService::class.java).setAction(ACTION_TOGGLE_PAUSE),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val stopActionIntent = PendingIntent.getService(
+        val shutdownActionIntent = PendingIntent.getService(
             this,
-            REQ_EMERGENCY_STOP,
-            Intent(this, CaptureForegroundService::class.java).setAction(ACTION_EMERGENCY_STOP),
+            REQ_SHUTDOWN_ALL,
+            Intent(this, CaptureForegroundService::class.java).setAction(ACTION_SHUTDOWN_ALL),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
@@ -173,7 +195,7 @@ class CaptureForegroundService : Service() {
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .addAction(0, pauseLabel, toggleActionIntent)
-            .addAction(0, "Emergency Stop", stopActionIntent)
+            .addAction(0, "Stop & Exit", shutdownActionIntent)
 
         CaptureServiceRegistry.contentLaunchIntentFactory?.invoke(this)?.let { launchPi ->
             builder.setContentIntent(launchPi)
@@ -184,6 +206,8 @@ class CaptureForegroundService : Service() {
 
     private fun stopSelfCleanly() {
         stopForeground(STOP_FOREGROUND_REMOVE)
+        getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+        foregroundStarted = false
         stopSelf()
     }
 
@@ -209,12 +233,14 @@ class CaptureForegroundService : Service() {
         const val ACTION_STOP_CAPTURE = "com.chessscreenanalyzer.android.action.STOP_CAPTURE"
         const val ACTION_TOGGLE_PAUSE = "com.chessscreenanalyzer.android.action.TOGGLE_PAUSE"
         const val ACTION_EMERGENCY_STOP = "com.chessscreenanalyzer.android.action.EMERGENCY_STOP"
+        const val ACTION_SHUTDOWN_ALL = "com.chessscreenanalyzer.android.action.SHUTDOWN_ALL"
 
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
 
         private const val REQ_TOGGLE_PAUSE = 101
         private const val REQ_EMERGENCY_STOP = 102
+        private const val REQ_SHUTDOWN_ALL = 103
 
         fun createStartIntent(
             context: Context,
@@ -234,5 +260,8 @@ class CaptureForegroundService : Service() {
 
         fun createEmergencyStopIntent(context: Context): Intent =
             Intent(context, CaptureForegroundService::class.java).setAction(ACTION_EMERGENCY_STOP)
+
+        fun createShutdownAllIntent(context: Context): Intent =
+            Intent(context, CaptureForegroundService::class.java).setAction(ACTION_SHUTDOWN_ALL)
     }
 }

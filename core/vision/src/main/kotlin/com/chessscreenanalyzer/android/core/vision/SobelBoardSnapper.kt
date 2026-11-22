@@ -11,6 +11,16 @@ import kotlin.math.round
  * Pure-Kotlin port of `src/vision/grid.py` Sobel 8x8 board snapping and exclude-rect overlap checks.
  */
 object SobelBoardSnapper {
+    fun clampToImage(rect: ScreenRect, imgWidth: Int, imgHeight: Int): ScreenRect {
+        val safeW = imgWidth.coerceAtLeast(1)
+        val safeH = imgHeight.coerceAtLeast(1)
+        val l = rect.left.coerceIn(0, safeW - 1)
+        val t = rect.top.coerceIn(0, safeH - 1)
+        val r = rect.right.coerceIn(l + 1, safeW)
+        val b = rect.bottom.coerceIn(t + 1, safeH)
+        return ScreenRect(l, t, r - l, b - t)
+    }
+
     fun boxIoU(a: ScreenRect, b: ScreenRect): Float {
         val ix1 = max(a.left, b.left)
         val iy1 = max(a.top, b.top)
@@ -54,10 +64,11 @@ object SobelBoardSnapper {
         effMin: Int,
         sourceIsBgr: Boolean = false,
     ): ScreenRect {
-        val fx = candidate.left
-        val fy = candidate.top
-        val fw = candidate.width
-        val fh = candidate.height
+        val safeCandidate = clampToImage(candidate, imgWidth, imgHeight)
+        val fx = safeCandidate.left
+        val fy = safeCandidate.top
+        val fw = safeCandidate.width
+        val fh = safeCandidate.height
         val pad = max(6, round(max(fw, fh) * 0.03).toInt())
         val sx0 = max(0, fx - pad)
         val sy0 = max(0, fy - pad)
@@ -65,6 +76,18 @@ object SobelBoardSnapper {
         val sy1 = min(imgHeight, fy + fh + pad)
         val swC = sx1 - sx0
         val shC = sy1 - sy0
+        val touchesHorizontalEdges = fx <= 4 && (fx + fw) >= imgWidth - 4
+
+        if (touchesHorizontalEdges && imgWidth <= imgHeight && imgWidth >= effMin && shC >= imgWidth) {
+            val side = imgWidth
+            val pitch = side / 8.0
+            val grayS = extractGrayCrop(rgba, rowStride, pixelStride, sx0, sy0, swC, shC, sourceIsBgr)
+            val (_, syProf) = computeSobelAxisProfiles(grayS, swC, shC)
+            val bestStart = combPeakStarts(syProf, pitch, topK = 1).firstOrNull()
+            val rawTop = if (bestStart != null) sy0 + bestStart else fy + (fh - side) / 2
+            val snappedTop = rawTop.coerceIn(0, max(0, imgHeight - side))
+            return clampToImage(ScreenRect(0, snappedTop, side, side), imgWidth, imgHeight)
+        }
 
         if (min(swC, shC) >= 64) {
             val grayS = extractGrayCrop(rgba, rowStride, pixelStride, sx0, sy0, swC, shC, sourceIsBgr)
@@ -78,29 +101,32 @@ object SobelBoardSnapper {
                 val pyLen = y1 - y0
                 if (min(pxLen, pyLen) >= effMin * 0.9f) {
                     if (abs(pxLen - pyLen) <= 4.0f) {
-                        return ScreenRect(
-                            left = sx0 + round(x0).toInt(),
-                            top = sy0 + round(y0).toInt(),
-                            width = round(pxLen).toInt() + 1,
-                            height = round(pyLen).toInt() + 1,
-                        )
+                        val w = min(imgWidth, round(pxLen).toInt() + 1)
+                        val h = min(imgHeight, round(pyLen).toInt() + 1)
+                        val l = (sx0 + round(x0).toInt()).coerceIn(0, max(0, imgWidth - w))
+                        val t = (sy0 + round(y0).toInt()).coerceIn(0, max(0, imgHeight - h))
+                        return clampToImage(ScreenRect(l, t, w, h), imgWidth, imgHeight)
                     }
                     if (px >= py) {
                         val pitch = pxLen / 8.0
-                        val side = round(8.0 * pitch).toInt()
+                        val side = min(round(8.0 * pitch).toInt(), min(imgWidth, imgHeight))
                         val starts = combPeakStarts(syProf, pitch, topK = 1)
                         val ny0 = starts.firstOrNull() ?: round(
                             max(0.0, min((shC - side).toDouble(), y0 + 0.5 * (pyLen - side))),
                         ).toInt()
-                        return ScreenRect(sx0 + round(x0).toInt(), sy0 + ny0, side, side)
+                        val l = (sx0 + round(x0).toInt()).coerceIn(0, max(0, imgWidth - side))
+                        val t = (sy0 + ny0).coerceIn(0, max(0, imgHeight - side))
+                        return clampToImage(ScreenRect(l, t, side, side), imgWidth, imgHeight)
                     } else {
                         val pitch = pyLen / 8.0
-                        val side = round(8.0 * pitch).toInt()
+                        val side = min(round(8.0 * pitch).toInt(), min(imgWidth, imgHeight))
                         val starts = combPeakStarts(sxProf, pitch, topK = 1)
                         val nx0 = starts.firstOrNull() ?: round(
                             max(0.0, min((swC - side).toDouble(), x0 + 0.5 * (pxLen - side))),
                         ).toInt()
-                        return ScreenRect(sx0 + nx0, sy0 + round(y0).toInt(), side, side)
+                        val l = (sx0 + nx0).coerceIn(0, max(0, imgWidth - side))
+                        val t = (sy0 + round(y0).toInt()).coerceIn(0, max(0, imgHeight - side))
+                        return clampToImage(ScreenRect(l, t, side, side), imgWidth, imgHeight)
                     }
                 }
             }
@@ -115,14 +141,14 @@ object SobelBoardSnapper {
             return if (fw > fh) {
                 val starts = combPeakStarts(sxProf, pitch, topK = 1)
                 val nx = starts.firstOrNull() ?: ((fw - side) / 2)
-                ScreenRect(fx + nx, fy, side, side)
+                clampToImage(ScreenRect(fx + nx, fy, side, side), imgWidth, imgHeight)
             } else {
                 val starts = combPeakStarts(syProf, pitch, topK = 1)
                 val ny = starts.firstOrNull() ?: ((fh - side) / 2)
-                ScreenRect(fx, fy + ny, side, side)
+                clampToImage(ScreenRect(fx, fy + ny, side, side), imgWidth, imgHeight)
             }
         }
-        return candidate
+        return clampToImage(candidate, imgWidth, imgHeight)
     }
 
     internal fun extractGrayCrop(

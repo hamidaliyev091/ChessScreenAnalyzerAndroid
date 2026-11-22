@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
@@ -86,6 +87,7 @@ data class DashboardActions(
     val onResync: () -> Unit = {},
     val onToggleArm: () -> Unit = {},
     val onToggleOverlay: () -> Unit = {},
+    val onStopAndExit: () -> Unit = {},
     val onSelectOrientation: (BoardOrientation) -> Unit = {},
     val onFlipPreviewBoard: () -> Unit = {},
     val onCopyFen: (String) -> Unit = {},
@@ -118,6 +120,7 @@ fun DashboardScreen(
         TopTelemetryBar(
             telemetry = t,
             flagSecureMode = state.flagSecureMode,
+            projectionActive = state.permissions.projectionActive,
             onOpenSettings = actions.onOpenSettings,
             onOpenOnboarding = actions.onOpenOnboarding,
             onOpenLogs = actions.onOpenLogs,
@@ -183,6 +186,7 @@ fun DashboardScreen(
 fun TopTelemetryBar(
     telemetry: TelemetrySnapshot,
     flagSecureMode: FlagSecureMode,
+    projectionActive: Boolean,
     onOpenSettings: () -> Unit,
     onOpenOnboarding: () -> Unit,
     onOpenLogs: () -> Unit,
@@ -269,6 +273,9 @@ fun TopTelemetryBar(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 TelemetryChip("Stockfish 19 · arm64", MatteObsidianColors.Emerald)
+                if (projectionActive) {
+                    TelemetryChip("CAPTURE ON", MatteObsidianColors.Emerald)
+                }
                 TelemetryChip(backendLabel, MatteObsidianColors.Sky)
                 TelemetryChip("$fpsStr · $latStr", MatteObsidianColors.TextSecondary)
                 if (flagSecureMode != FlagSecureMode.UNKNOWN) {
@@ -373,6 +380,15 @@ fun QuickActionBar(
                 highlightBg = MatteObsidianColors.EmeraldDeep,
                 highlightFg = Color(0xFF34D399),
                 onClick = actions.onToggleOverlay,
+            )
+
+            QuickChipButton(
+                label = "Stop & Exit",
+                icon = Icons.Rounded.PowerSettingsNew,
+                highlighted = true,
+                highlightBg = MatteObsidianColors.CrimsonDeep,
+                highlightFg = Color(0xFFFDA4AF),
+                onClick = actions.onStopAndExit,
             )
         }
     }
