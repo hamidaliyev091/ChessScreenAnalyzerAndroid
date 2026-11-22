@@ -14,9 +14,11 @@ data class FrameLuminanceStats(
     val meanLuma: Float,
     val maxLuma: Int,
     val nonBlackRatio: Float,
+    val p95Luma: Int = maxLuma,
+    val minLuma: Int = 0,
 ) {
     val isBlankOrSecureBlocked: Boolean
-        get() = sampleCount > 0 && meanLuma < 2.0f && maxLuma <= 4 && nonBlackRatio < 0.01f
+        get() = sampleCount > 0 && meanLuma < 2.5f && p95Luma < 12 && nonBlackRatio < 0.08f
 }
 
 data class YoloPrepResult(
@@ -664,17 +666,20 @@ object VisionPreprocessor {
         gridSteps: Int = 12,
     ): FrameLuminanceStats {
         if (imgWidth <= 0 || imgHeight <= 0 || rowStride <= 0 || pixelStride < 3) {
-            return FrameLuminanceStats(sampleCount = 0, meanLuma = 0f, maxLuma = 0, nonBlackRatio = 0f)
+            return FrameLuminanceStats(sampleCount = 0, meanLuma = 0f, maxLuma = 0, nonBlackRatio = 0f, p95Luma = 0, minLuma = 0)
         }
+        val defaultTop = if (cropRect == null && imgHeight >= 32) (imgHeight * 0.10f).toInt() else 0
+        val defaultBottom = if (cropRect == null && imgHeight >= 32) (imgHeight * 0.92f).toInt().coerceAtLeast(defaultTop + 1) else imgHeight
         val left = (cropRect?.left ?: 0).coerceIn(0, imgWidth - 1)
-        val top = (cropRect?.top ?: 0).coerceIn(0, imgHeight - 1)
+        val top = (cropRect?.top ?: defaultTop).coerceIn(0, imgHeight - 1)
         val right = (cropRect?.right ?: imgWidth).coerceIn(left + 1, imgWidth)
-        val bottom = (cropRect?.bottom ?: imgHeight).coerceIn(top + 1, imgHeight)
+        val bottom = (cropRect?.bottom ?: defaultBottom).coerceIn(top + 1, imgHeight)
         val w = right - left
         val h = bottom - top
         val steps = gridSteps.coerceIn(4, 24)
         val buf = rgba.duplicate()
         val cap = buf.capacity()
+        val samples = IntArray(steps * steps)
         var sumLuma = 0L
         var maxLuma = 0
         var nonBlack = 0
@@ -693,6 +698,7 @@ object VisionPreprocessor {
                 val g = c1
                 val b = if (sourceIsBgr) c0 else c2
                 val luma = ((299 * r + 587 * g + 114 * b) / 1000).coerceIn(0, 255)
+                samples[count] = luma
                 sumLuma += luma
                 if (luma > maxLuma) maxLuma = luma
                 if (luma > 4) nonBlack++
@@ -700,13 +706,18 @@ object VisionPreprocessor {
             }
         }
         if (count == 0) {
-            return FrameLuminanceStats(sampleCount = 0, meanLuma = 0f, maxLuma = 0, nonBlackRatio = 0f)
+            return FrameLuminanceStats(sampleCount = 0, meanLuma = 0f, maxLuma = 0, nonBlackRatio = 0f, p95Luma = 0, minLuma = 0)
         }
+        java.util.Arrays.sort(samples, 0, count)
+        val minLuma = samples[0]
+        val p95Luma = samples[((count - 1) * 95) / 100]
         return FrameLuminanceStats(
             sampleCount = count,
             meanLuma = sumLuma.toFloat() / count.toFloat(),
             maxLuma = maxLuma,
             nonBlackRatio = nonBlack.toFloat() / count.toFloat(),
+            p95Luma = p95Luma,
+            minLuma = minLuma,
         )
     }
 

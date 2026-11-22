@@ -23,15 +23,15 @@ class ClockTimeManagerTest {
         assertEquals(16, plenty.depth)
         assertFalse(plenty.isTimeScramble)
 
-        // 60-180s -> 450ms, depth 14
+        // 60-180s -> 380ms, depth 14
         val mid = ClockTimeManager.computeBudget(cfg, 120_000L)
-        assertEquals(450L, mid.movetimeMs)
+        assertEquals(380L, mid.movetimeMs)
         assertEquals(14, mid.depth)
         assertFalse(mid.isTimeScramble)
 
-        // 20-60s -> 200ms, depth 12
+        // 20-60s -> 180ms, depth 12
         val low = ClockTimeManager.computeBudget(cfg, 35_000L)
-        assertEquals(200L, low.movetimeMs)
+        assertEquals(180L, low.movetimeMs)
         assertEquals(12, low.depth)
         assertFalse(low.isTimeScramble)
 
@@ -76,14 +76,15 @@ class ClockTimeManagerTest {
         assertFalse(unknown.isTimeScramble)
 
         val mid = ClockTimeManager.computeTimingProfile(base, 60_000L)
-        assertEquals(450L, mid.movetimeMs)
+        assertEquals(380L, mid.movetimeMs)
         assertEquals(14, mid.maxDepth)
+        assertEquals(320L, mid.verifyInitialSettleMs)
         assertFalse(mid.isTimeScramble)
 
         val lowNormal = ClockTimeManager.computeTimingProfile(base, 20_000L)
-        assertEquals(200L, lowNormal.movetimeMs)
+        assertEquals(180L, lowNormal.movetimeMs)
         assertEquals(12, lowNormal.maxDepth)
-        assertEquals(320L, lowNormal.verifyInitialSettleMs)
+        assertEquals(220L, lowNormal.verifyInitialSettleMs)
         assertEquals(3, lowNormal.stabilityFramesRequired)
         assertFalse(lowNormal.isTimeScramble)
 

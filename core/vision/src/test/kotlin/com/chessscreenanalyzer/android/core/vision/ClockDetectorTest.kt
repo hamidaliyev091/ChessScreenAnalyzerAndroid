@@ -207,4 +207,63 @@ class ClockDetectorTest {
         val opp2 = detector.detect(oppZeroFrame, w, h, w * 4, 4, boardRect, nowMs = 9_500L)
         assertEquals(GameOverReason.FLAGGED_OPPONENT, opp2.confirmedFlagReason)
     }
+
+    @Test
+    fun detectsDarkModeLichessClocksWithSmallTenthsAndTriggersFlaggedSelf() {
+        val w = 720
+        val h = 1280
+        val boardRect = ScreenRect(0, 280, 720, 720)
+        val detector = ClockDetector()
+
+        // Lichess dark mode: top 01:15 light-on-#262421, bottom 00:00.0 light-on-maroon #4A2322 with smaller .0
+        val frame = ClockDetector.renderSyntheticClockFrame(
+            imgWidth = w,
+            imgHeight = h,
+            boardRect = boardRect,
+            topText = "01:15",
+            bottomText = "00:00.0",
+            topBgRgb = intArrayOf(0x26, 0x24, 0x21),
+            topFgRgb = intArrayOf(0xF0, 0xF4, 0xF8),
+            bottomBgRgb = intArrayOf(0x4A, 0x23, 0x22),
+            bottomFgRgb = intArrayOf(0xF0, 0xF4, 0xF8),
+            smallTenths = true,
+        )
+
+        val snap1 = detector.detect(frame, w, h, w * 4, 4, boardRect, nowMs = 1_000L)
+        assertEquals(75_000L, snap1.opponentTimeMs)
+        assertEquals(0L, snap1.myTimeMs)
+        assertEquals(GameOverReason.NONE, snap1.confirmedFlagReason)
+
+        frame.rewind()
+        val snap2 = detector.detect(frame, w, h, w * 4, 4, boardRect, nowMs = 1_500L)
+        assertEquals(75_000L, snap2.opponentTimeMs)
+        assertEquals(0L, snap2.myTimeMs)
+        assertEquals(GameOverReason.FLAGGED_SELF, snap2.confirmedFlagReason)
+    }
+
+    @Test
+    fun detectsDarkModeChessComClocksBothPolarities() {
+        val w = 720
+        val h = 1280
+        val boardRect = ScreenRect(0, 280, 720, 720)
+        val detector = ClockDetector()
+
+        // Chess.com dark mode: top 4:58 light-on-#262421, bottom 4:50 dark-on-light-grey #D8DCE2
+        val frame = ClockDetector.renderSyntheticClockFrame(
+            imgWidth = w,
+            imgHeight = h,
+            boardRect = boardRect,
+            topText = "4:58",
+            bottomText = "4:50",
+            topBgRgb = intArrayOf(0x26, 0x24, 0x21),
+            topFgRgb = intArrayOf(0xE8, 0xEC, 0xF2),
+            bottomBgRgb = intArrayOf(0xD8, 0xDC, 0xE2),
+            bottomFgRgb = intArrayOf(0x1E, 0x22, 0x2A),
+        )
+
+        val snap = detector.detect(frame, w, h, w * 4, 4, boardRect, nowMs = 1_000L)
+        assertEquals(298_000L, snap.opponentTimeMs)
+        assertEquals(290_000L, snap.myTimeMs)
+        assertEquals(ClockTurnState.MY_CLOCK_ACTIVE, snap.turnState)
+    }
 }

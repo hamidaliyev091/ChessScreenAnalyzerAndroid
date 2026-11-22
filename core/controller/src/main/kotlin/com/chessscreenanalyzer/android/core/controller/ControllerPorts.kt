@@ -11,6 +11,7 @@ import com.chessscreenanalyzer.android.core.model.ScrambleTimingProfile
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import com.chessscreenanalyzer.android.core.engine.StockfishUciClient
 import com.chessscreenanalyzer.android.core.vision.FenifyBoardReader
+import com.chessscreenanalyzer.android.core.vision.NeuralBoardRead
 import com.chessscreenanalyzer.android.core.vision.NeuralBoardTracker
 import com.chessscreenanalyzer.android.core.vision.OcclusionStroke
 import kotlinx.coroutines.flow.StateFlow
@@ -199,7 +200,9 @@ interface BoardTrackerPort {
     fun currentBoard(): ChessBoard?
     fun inferOrientation(frame: CapturedFrame, region: ScreenRect): BoardOrientation?
     fun detect(frame: CapturedFrame, region: ScreenRect): String?
+    fun detectFromRead(read: NeuralBoardRead): String? = null
     fun isMovePlayed(frame: CapturedFrame, region: ScreenRect, fromSq: String, toSq: String): Boolean
+    fun isMovePlayedFromLastRead(fromSq: String, toSq: String): Boolean = false
 }
 
 class NeuralBoardTrackerPort(
@@ -275,6 +278,9 @@ class NeuralBoardTrackerPort(
             sourceIsBgr = frame.isBgr,
         )
 
+    override fun detectFromRead(read: NeuralBoardRead): String? =
+        tracker.detectFromRead(read)
+
     override fun isMovePlayed(
         frame: CapturedFrame,
         region: ScreenRect,
@@ -291,4 +297,7 @@ class NeuralBoardTrackerPort(
         toSq = toSq,
         sourceIsBgr = frame.isBgr,
     )
+
+    override fun isMovePlayedFromLastRead(fromSq: String, toSq: String): Boolean =
+        tracker.isMovePlayedFromLastRead(fromSq, toSq)
 }

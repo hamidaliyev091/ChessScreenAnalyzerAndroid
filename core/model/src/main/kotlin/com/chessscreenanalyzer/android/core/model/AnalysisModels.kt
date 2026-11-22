@@ -137,5 +137,5 @@ data class ScrambleTimingProfile(
     val allowImmediateOccupancyFallback: Boolean,
 ) {
     val isTimeScramble: Boolean
-        get() = verifyInitialSettleMs < 320L || allowImmediateOccupancyFallback
+        get() = verifyInitialSettleMs <= 150L || tapDurationMs < 50L || allowImmediateOccupancyFallback
 }

@@ -2210,6 +2210,168 @@ class AnalysisStateMachineTest {
         assertFalse(sm.telemetry.value.statusMessage == AnalysisStateMachine.CAPTURE_BLOCKED_STATUS)
     }
 
+    @Test
+    fun `autoDetectBoard with valid YOLO initialRead commits immediately without entering CALIBRATE`() = runTest {
+        val width = 640
+        val height = 640
+        val rows = 5
+        val cols = 6
+        val yoloData = FloatArray(rows * cols).apply {
+            this[0 * cols + 0] = 300f
+            this[1 * cols + 0] = 300f
+            this[2 * cols + 0] = 400f
+            this[3 * cols + 0] = 400f
+            this[4 * cols + 0] = 0.96f
+        }
+        val locator = YoloBoardLocator(
+            backend = object : YoloLocatorBackend {
+                override val providerName: String = "CPU"
+                override fun isAvailable(): Boolean = true
+                override fun run(inputTensor: FloatBuffer): YoloRawOutput = YoloRawOutput(yoloData, rows, cols)
+                override fun close() = Unit
+            },
+        )
+        val boardReader = FenifyBoardReader(FakeBoardReaderBackend(listOf(START_FEN)))
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame(width, height, fillByte = 120.toByte()))
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            boardReader = boardReader,
+            yoloLocator = locator,
+            initialConfig = ChessConfig(mode = AppMode.OVERLAY, orientation = BoardOrientation.WHITE_BOTTOM),
+        )
+
+        sm.autoDetectBoard()
+        sm.processPendingCommands()
+
+        assertEquals(MachineState.DETECTED_MOVE, sm.state.value)
+        assertEquals(START_FEN, sm.telemetry.value.currentFen)
+        assertFalse(sm.logs.value.any { it.contains("IDLE -> CALIBRATE") })
+    }
+
+    @Test
+    fun `calibrate rejects phantom implausible non-board FEN and non-checkerboard frames`() = runTest {
+        val overlay = FakeOverlayController()
+        val tracker = ScriptedTracker().apply {
+            // 4 white knights + 0 pawns hallucinated from non-board UI
+            enqueueFen("8/2N1N3/3N4/5N2/8/Q1K4r/6R1/3nk3 w - - 0 1")
+            // Even valid-piece FEN on non-checkerboard split bright/dark UI frame must be rejected
+            enqueueFen(START_FEN)
+        }
+        val nonBoardFrame = CapturedFrame(
+            buffer = ByteBuffer.allocateDirect(600 * 600 * 4).apply {
+                for (y in 0 until 600) {
+                    val v = if (y < 300) 220.toByte() else 10.toByte()
+                    for (x in 0 until 600) {
+                        val off = (y * 600 + x) * 4
+                        put(off, v)
+                        put(off + 1, v)
+                        put(off + 2, v)
+                        put(off + 3, 255.toByte())
+                    }
+                }
+                rewind()
+            },
+            width = 600,
+            height = 600,
+            rowStride = 600 * 4,
+            pixelStride = 4,
+            timestampNs = 1_000L,
+        )
+        val frameSrc = FakeFrameSource(persistentFallback = nonBoardFrame)
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            overlayController = overlay,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(mode = AppMode.OVERLAY),
+            initialRegion = TEST_REGION,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // Rejects phantom 4-knight FEN
+        assertEquals(MachineState.CALIBRATE, sm.state.value)
+        assertNull(sm.telemetry.value.currentFen)
+        assertTrue(sm.logs.value.any { it.contains("Rejected phantom calibration") })
+
+        sm.stepOnce() // Rejects non-checkerboard frame even with START_FEN
+        assertEquals(MachineState.CALIBRATE, sm.state.value)
+        assertNull(sm.telemetry.value.currentFen)
+    }
+
+    @Test
+    fun `screenshot system packages do not disarm autoclick`() = runTest {
+        val dispatcher = FakeMoveDispatcher(initialArmed = true)
+        val tracker = ScriptedTracker().apply { enqueueFen(START_FEN) }
+        val sm = AnalysisStateMachine(
+            frameSource = FakeFrameSource(persistentFallback = solidRgbaFrame()),
+            moveDispatcher = dispatcher,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(mode = AppMode.AUTOCLICK, requireArm = true),
+            initialRegion = TEST_REGION,
+        )
+
+        sm.armAutoclick()
+        sm.processPendingCommands()
+        assertTrue(sm.telemetry.value.autoclickArmed)
+
+        sm.onForegroundPackageChanged("org.lichess.mobileapp")
+        sm.processPendingCommands()
+        assertTrue(sm.telemetry.value.autoclickArmed)
+
+        sm.onForegroundPackageChanged("com.oplus.screenshot")
+        sm.processPendingCommands()
+        assertTrue(sm.telemetry.value.autoclickArmed)
+        assertTrue(dispatcher.armed.value)
+        assertEquals(0, dispatcher.emergencyAbortCalls)
+    }
+
+    @Test
+    fun `verifying confirms landed move on first poll occupancy check without full timeout`() = runTest {
+        val dispatcher = FakeMoveDispatcher(initialArmed = true)
+        val tracker = ScriptedTracker().apply {
+            enqueueFen(START_FEN, START_FEN)
+            enqueueMovePlayed(true)
+        }
+        val engine = FakeEnginePort(bestMove = "e2e4")
+        val sm = AnalysisStateMachine(
+            frameSource = FakeFrameSource(persistentFallback = solidRgbaFrame()),
+            moveDispatcher = dispatcher,
+            trackerPort = tracker,
+            enginePort = engine,
+            initialConfig = ChessConfig(
+                mode = AppMode.AUTOCLICK,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                delaySeconds = 0f,
+                requireArm = false,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+            verifyTimeoutMs = 1_500L,
+            verifyPollIntervalMs = 150L,
+            verifyInitialSettleMs = 320L,
+            monotonicNowMs = { testScheduler.currentTime },
+            ioDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        for (i in 0 until 20) {
+            if (sm.state.value == MachineState.CLICKING) break
+            sm.stepOnce()
+            kotlinx.coroutines.delay(5)
+        }
+        assertEquals(MachineState.CLICKING, sm.state.value)
+        sm.stepOnce() // CLICKING -> VERIFYING
+        assertEquals(MachineState.VERIFYING, sm.state.value)
+
+        val tBeforeVerify = testScheduler.currentTime
+        sm.stepOnce() // Poll 0 immediately checks occupancy -> IDLE in 320ms without retry or timeout!
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertEquals(320L, testScheduler.currentTime - tBeforeVerify)
+        assertEquals(1, dispatcher.executedMoves.size)
+        assertFalse(sm.isAutoplayLocked())
+    }
+
     private class FakeBoardReaderBackend(
         private val fens: List<String>,
     ) : BoardReaderBackend {

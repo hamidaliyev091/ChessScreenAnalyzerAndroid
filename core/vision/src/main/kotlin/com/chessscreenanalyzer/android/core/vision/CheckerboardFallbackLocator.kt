@@ -440,6 +440,8 @@ object CheckerboardFallbackLocator {
         var bestRect: ScreenRect? = null
         var bestScore = -1f
         var bestLowPieceConfHint = false
+        var bestRead: NeuralBoardRead? = null
+        var bestGridScore = 0f
         var bestFallbackRect: ScreenRect? = null
         var bestFallbackScore = -1f
 
@@ -480,6 +482,7 @@ object CheckerboardFallbackLocator {
             if (gridScore < 0.45f) continue
 
             var totalScore = gridScore + 0.05f * (evalRect.width.toFloat() / minDim.toFloat())
+            var acceptedRead: NeuralBoardRead? = null
             if (reader != null && reader.isReady()) {
                 val read = runCatching {
                     reader.readBoard(
@@ -505,6 +508,7 @@ object CheckerboardFallbackLocator {
                     }
                     continue
                 }
+                acceptedRead = read
                 totalScore = gridScore * 0.45f +
                     read.meanConfidence * 0.35f +
                     (if (validPl) 0.15f else 0f) +
@@ -515,6 +519,8 @@ object CheckerboardFallbackLocator {
                 bestScore = totalScore
                 bestRect = evalRect
                 bestLowPieceConfHint = false
+                bestRead = acceptedRead
+                bestGridScore = gridScore
             }
         }
 
@@ -522,6 +528,8 @@ object CheckerboardFallbackLocator {
             bestRect = bestFallbackRect
             bestScore = bestFallbackScore
             bestLowPieceConfHint = true
+            bestRead = null
+            bestGridScore = bestFallbackScore / 0.80f
         }
 
         val chosen = bestRect ?: return null
@@ -532,6 +540,8 @@ object CheckerboardFallbackLocator {
             latencyMs = elapsedMs,
             provider = "GridFallback",
             lowPieceConfidenceHint = bestLowPieceConfHint,
+            initialRead = if (!bestLowPieceConfHint) bestRead else null,
+            gridScore = bestGridScore,
         )
     }
 

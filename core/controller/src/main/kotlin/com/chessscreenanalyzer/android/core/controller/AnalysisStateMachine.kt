@@ -21,6 +21,7 @@ import com.chessscreenanalyzer.android.core.model.MachineState
 import com.chessscreenanalyzer.android.core.model.ScrambleTimingProfile
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import com.chessscreenanalyzer.android.core.model.TelemetrySnapshot
+import com.chessscreenanalyzer.android.core.vision.CheckerboardFallbackLocator
 import com.chessscreenanalyzer.android.core.vision.ClockDetector
 import com.chessscreenanalyzer.android.core.vision.FenifyBoardReader
 import com.chessscreenanalyzer.android.core.vision.FrameChangeDecision
@@ -212,6 +213,7 @@ class AnalysisStateMachine(
     private val clockDetector = ClockDetector()
     private var latestClockSnapshot: ClockSnapshot = ClockSnapshot()
     private var latestClockUpdatedAtMs: Long = 0L
+    private var lastClockDiagLogAtMs: Long = 0L
     @Volatile
     private var forcedClockSnapshotForTest: ClockSnapshot? = null
     @Volatile
@@ -434,6 +436,9 @@ class AnalysisStateMachine(
 
     fun onForegroundPackageChanged(packageName: String?) {
         val pkg = packageName?.takeIf { it.isNotBlank() }
+        if (pkg != null && isTransientForegroundPackage(pkg)) {
+            return
+        }
         var triggerImmediateAbort = false
         synchronized(safetyLock) {
             if (pkg != null) {
@@ -914,10 +919,26 @@ class AnalysisStateMachine(
 
     private fun isCaptureActive(): Boolean = frameSource?.captureActive?.value == true
 
+    private fun isTransientForegroundPackage(pkg: String): Boolean {
+        val lower = pkg.trim().lowercase(Locale.US)
+        return lower.isEmpty() ||
+            lower == "android" ||
+            lower == "com.android.systemui" ||
+            lower == "com.oplus.uxdesign" ||
+            lower == "com.oplus.screenshot" ||
+            lower == "com.coloros.screenshot" ||
+            lower == "com.oneplus.screenshot" ||
+            lower == "com.miui.screenshot" ||
+            lower == "com.samsung.android.app.smartcapture" ||
+            lower == "com.google.android.markup" ||
+            lower.contains("screenshot") ||
+            lower.contains(".inputmethod.") ||
+            lower.contains("honeyboard")
+    }
+
     private fun handleForegroundPackageInternal(pkg: String?) {
         if (pkg == null) return
-        val lower = pkg.trim().lowercase(Locale.US)
-        if (lower == "android" || lower == "com.android.systemui" || lower == "com.oplus.uxdesign") {
+        if (isTransientForegroundPackage(pkg)) {
             return
         }
         if (latestForegroundPackage != pkg) {
@@ -1197,6 +1218,18 @@ class AnalysisStateMachine(
                     sourceIsBgr = f.isBgr,
                 )
             } else {
+                if (res.initialRead != null && !res.lowPieceConfidenceHint) {
+                    updateClockFromFrame(f, res.rect)
+                    frameChangeDetector.evaluate(
+                        rgba = f.buffer,
+                        imgWidth = f.width,
+                        imgHeight = f.height,
+                        rowStride = f.rowStride,
+                        pixelStride = f.pixelStride,
+                        boardRect = res.rect,
+                        sourceIsBgr = f.isBgr,
+                    )
+                }
                 null
             }
             res to stats
@@ -1210,7 +1243,7 @@ class AnalysisStateMachine(
             if (frameStats?.isBlankOrSecureBlocked == true) {
                 appendLog(
                     "WARN",
-                    "Captured frame is blank/black (meanLuma=${"%.1f".format(java.util.Locale.US, frameStats.meanLuma)}, maxLuma=${frameStats.maxLuma}) — $CAPTURE_BLOCKED_STATUS",
+                    "Captured frame is blank/black (meanLuma=${"%.1f".format(java.util.Locale.US, frameStats.meanLuma)}, p95Luma=${frameStats.p95Luma}, maxLuma=${frameStats.maxLuma}) — $CAPTURE_BLOCKED_STATUS",
                 )
                 reportStatus(CAPTURE_BLOCKED_STATUS)
                 overlayController?.setWarning(CAPTURE_BLOCKED_STATUS, _boardRegion.value)
@@ -1234,6 +1267,38 @@ class AnalysisStateMachine(
         } else {
             reportStatus("Detected board (${physRect.width}×${physRect.height} px)")
             overlayController?.flashBoardLocked(physRect, 1400L)
+            val initRead = detected.initialRead
+            val orientCompatible = initRead != null &&
+                (config.orientation == BoardOrientation.AUTO || initRead.resolvedOrientation == config.orientation)
+            if (initRead != null && orientCompatible) {
+                val tracker = effectiveTracker
+                val directFen = tracker?.detectFromRead(initRead)
+                if (directFen != null && isPlausibleInitialCalibrationFen(directFen)) {
+                    appendLog("INFO", "Auto-detect direct calibration committed: $directFen")
+                    lastStableFen = directFen
+                    lastBaseFen = directFen
+                    detectionFailures = 0
+                    if (config.orientation == BoardOrientation.AUTO) {
+                        val detOrient = tracker.resolvedOrientation
+                        if (detOrient == BoardOrientation.WHITE_BOTTOM || detOrient == BoardOrientation.BLACK_BOTTOM) {
+                            updateResolvedOrientation(detOrient)
+                        }
+                    }
+                    if (checkGameOver(directFen)) {
+                        return
+                    }
+                    emitTelemetry(force = true)
+                    if (fenTurn(directFen) == ourColor) {
+                        transitionTo(MachineState.DETECTED_MOVE)
+                    } else {
+                        transitionTo(MachineState.IDLE)
+                    }
+                    return
+                } else if (directFen != null) {
+                    appendLog("WARN", "Rejected implausible direct auto-detect FEN ($directFen) — falling back to CALIBRATE")
+                    tracker?.resetCalibration()
+                }
+            }
         }
 
         if (!attemptImmediateCalibrationOnLiveFrame(physRect)) {
@@ -1324,14 +1389,57 @@ class AnalysisStateMachine(
         transitionTo(MachineState.CALIBRATE)
     }
 
+    private fun validateInitialCalibration(
+        f: CapturedFrame,
+        region: ScreenRect,
+        detectedFen: String,
+    ): Boolean {
+        val cropStats = VisionPreprocessor.sampleFrameLuminanceStats(
+            rgba = f.buffer,
+            imgWidth = f.width,
+            imgHeight = f.height,
+            rowStride = f.rowStride,
+            pixelStride = f.pixelStride,
+            cropRect = region,
+            sourceIsBgr = f.isBgr,
+        )
+        val has8x8Grid = if (cropStats.p95Luma - cropStats.minLuma >= 12 &&
+            minOf(region.width, region.height) >= 96
+        ) {
+            CheckerboardFallbackLocator.scoreCheckerboard8x8(
+                rgba = f.buffer,
+                imgWidth = f.width,
+                imgHeight = f.height,
+                rowStride = f.rowStride,
+                pixelStride = f.pixelStride,
+                rect = region,
+                sourceIsBgr = f.isBgr,
+            ) >= 0.22f
+        } else {
+            true
+        }
+        val plausiblePieces = isPlausibleInitialCalibrationFen(detectedFen)
+        if (!has8x8Grid || !plausiblePieces) {
+            appendLog("WARN", "Rejected phantom calibration ($detectedFen): gridOk=$has8x8Grid piecesOk=$plausiblePieces")
+            effectiveTracker?.resetCalibration()
+            return false
+        }
+        return true
+    }
+
     private suspend fun attemptImmediateCalibrationOnLiveFrame(region: ScreenRect): Boolean {
         val tracker = effectiveTracker ?: return false
         val frame = captureCleanFrame(allowTempHide = overlayVisible) ?: return false
         val (fen, cropStats) = frame.use { f ->
             recordFpsTick()
             updateClockFromFrame(f, region)
-            val detected = tracker.detect(f, region)
-            val stats = if (detected != null) {
+            val rawDetected = tracker.detect(f, region)
+            val validDetected = if (rawDetected != null && validateInitialCalibration(f, region, rawDetected)) {
+                rawDetected
+            } else {
+                null
+            }
+            val stats = if (validDetected != null) {
                 frameChangeDetector.evaluate(
                     rgba = f.buffer,
                     imgWidth = f.width,
@@ -1353,7 +1461,7 @@ class AnalysisStateMachine(
                     sourceIsBgr = f.isBgr,
                 )
             }
-            detected to stats
+            validDetected to stats
         }
         if (fen == null) {
             if (cropStats?.isBlankOrSecureBlocked == true) {
@@ -1428,8 +1536,13 @@ class AnalysisStateMachine(
         val (fen, cropStats) = frame.use { f ->
             recordFpsTick()
             updateClockFromFrame(f, region)
-            val detected = tracker?.detect(f, region)
-            val stats = if (detected != null) {
+            val rawDetected = tracker?.detect(f, region)
+            val validDetected = if (rawDetected != null && validateInitialCalibration(f, region, rawDetected)) {
+                rawDetected
+            } else {
+                null
+            }
+            val stats = if (validDetected != null) {
                 frameChangeDetector.evaluate(
                     rgba = f.buffer,
                     imgWidth = f.width,
@@ -1451,7 +1564,7 @@ class AnalysisStateMachine(
                     sourceIsBgr = f.isBgr,
                 )
             }
-            detected to stats
+            validDetected to stats
         }
 
         if (fen != null) {
@@ -2332,15 +2445,17 @@ class AnalysisStateMachine(
             if (frame != null) {
                 sawCapture = true
                 val allowOccupancyFallback =
-                    !promoPending && (pollIndex >= 1 || timing.allowImmediateOccupancyFallback)
+                    !promoPending && (pollIndex >= 1 || effectiveInitialSettleMs >= 100L || timing.allowImmediateOccupancyFallback)
                 val (fen, movePlayedOcc) = frame.use { f ->
                     updateClockFromFrame(f, region!!)
                     if (currentClockFlagReason() != GameOverReason.NONE) {
                         null to false
                     } else {
                         val detFen = effectiveTracker?.detect(f, region)
-                        val occ = if (detFen == null && allowOccupancyFallback && fromSq != null && toSq != null) {
-                            effectiveTracker?.isMovePlayed(f, region, fromSq, toSq) == true
+                        val fenMismatch = detFen != null && expectedFen != null && !fensMatch(detFen, expectedFen!!)
+                        val occ = if ((detFen == null || fenMismatch) && allowOccupancyFallback && fromSq != null && toSq != null) {
+                            effectiveTracker?.isMovePlayedFromLastRead(fromSq, toSq) == true ||
+                                effectiveTracker?.isMovePlayed(f, region, fromSq, toSq) == true
                         } else {
                             false
                         }
@@ -2381,7 +2496,7 @@ class AnalysisStateMachine(
                         return
                     }
                     if (allowOccupancyFallback && fromSq != null && toSq != null &&
-                        captureCleanCheckMovePlayed(region!!, fromSq, toSq)
+                        (movePlayedOcc || captureCleanCheckMovePlayed(region!!, fromSq, toSq))
                     ) {
                         appendLog("WARN", "Verification FEN mismatch, but occupancy confirms move landed")
                         val synced = expectedFen ?: effectiveTracker?.lastFen ?: lastStableFen
@@ -3012,8 +3127,18 @@ class AnalysisStateMachine(
             sourceIsBgr = frame.isBgr,
             nowMs = now,
         )
+        val prevSnap = latestClockSnapshot
         latestClockSnapshot = detected
         latestClockUpdatedAtMs = now
+        val diag = clockDetector.lastDiagnosticMessage
+        if (diag.isNotBlank() &&
+            (detected.turnState != prevSnap.turnState ||
+                detected.confirmedFlagReason != GameOverReason.NONE ||
+                now - lastClockDiagLogAtMs >= 5_000L)
+        ) {
+            lastClockDiagLogAtMs = now
+            appendLog("DEBUG", "Clock: $diag")
+        }
         effectiveTracker?.setClockTurnHint(
             if (config.adaptiveClockEnabled) detected.turnState else ClockTurnState.UNKNOWN,
         )
@@ -3167,7 +3292,7 @@ class AnalysisStateMachine(
         const val TELEMETRY_THROTTLE_MS = 250L
         const val DEFAULT_OWN_PACKAGE = "com.chessscreenanalyzer.android"
         const val CAPTURE_BLOCKED_STATUS =
-            "Screen capture is blank/black — target app or ColorOS blocked capture (FLAG_SECURE)"
+            "Capture blocked by app (FLAG_SECURE) — open Chess.com in Chrome"
         const val NOVELTY_SPRITE_HINT =
             "Board found, but custom piece artwork has low confidence — switch to standard 2D pieces (Neo/Classic) for reliable tracking"
 
@@ -3228,6 +3353,23 @@ class AnalysisStateMachine(
                 ?: candidateFen.trim().substringBefore(' ')
             val matched = BoardDiffMatcher.matchTwoPlyWithMoves(baseBoard, targetPlacement) ?: return false
             return matched.second.firstOrNull()?.toUci() == expectedMoveUci
+        }
+
+        fun isPlausibleInitialCalibrationFen(fen: String): Boolean {
+            val pieces = FenValidator.parseFenPlacement(fen) ?: return false
+            val wk = pieces.count { it == 'K' }
+            val bk = pieces.count { it == 'k' }
+            if (wk != 1 || bk != 1) return false
+            val total = pieces.count { it != null }
+            if (total !in 2..32) return false
+            return pieces.count { it == 'N' } <= 2 &&
+                pieces.count { it == 'n' } <= 2 &&
+                pieces.count { it == 'B' } <= 2 &&
+                pieces.count { it == 'b' } <= 2 &&
+                pieces.count { it == 'R' } <= 2 &&
+                pieces.count { it == 'r' } <= 2 &&
+                pieces.count { it == 'Q' } <= 1 &&
+                pieces.count { it == 'q' } <= 1
         }
     }
 }

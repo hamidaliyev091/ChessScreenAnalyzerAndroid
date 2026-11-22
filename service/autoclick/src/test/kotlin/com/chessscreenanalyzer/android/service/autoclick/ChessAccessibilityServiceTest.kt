@@ -168,6 +168,15 @@ class ChessAccessibilityServiceTest {
         assertEquals(PromotionProfile.LICHESS, dispatcher.inferredAppProfile.value)
         assertFalse(dispatcher.armed.value)
 
+        // Screenshot system packages are transient and must NEVER disarm armed autoclick
+        service.onAccessibilityEvent(windowChangedEvent("org.lichess.mobileapp"))
+        dispatcher.setArmed(true)
+        assertTrue(dispatcher.armed.value)
+        assertTrue(AccessibilityBridge.isTransientSystemPackage("com.oplus.screenshot"))
+        service.onAccessibilityEvent(windowChangedEvent("com.oplus.screenshot"))
+        assertTrue(dispatcher.armed.value)
+        assertEquals("org.lichess.mobileapp", AccessibilityBridge.foregroundPackage.value)
+
         dispatcher.close()
         controller.destroy()
     }

@@ -99,6 +99,8 @@ data class YoloDetectionResult(
     val latencyMs: Float,
     val provider: String,
     val lowPieceConfidenceHint: Boolean = false,
+    val initialRead: NeuralBoardRead? = null,
+    val gridScore: Float = 0f,
 )
 
 /**
@@ -220,6 +222,7 @@ class YoloBoardLocator(
         var bestMeanConf = -1f
         var bestPieceCount = -1
         var bestValidPlacement = false
+        var bestRead: NeuralBoardRead? = null
 
         var bestFallbackBox: ScreenRect? = null
         var bestFallbackRank = -1.0f
@@ -271,6 +274,7 @@ class YoloBoardLocator(
             var readMeanConf = -1f
             var readPieces = -1
             var readValidPl = false
+            var acceptedRead: NeuralBoardRead? = null
 
             if (reader != null && reader.isReady()) {
                 val read = runCatching {
@@ -319,6 +323,7 @@ class YoloBoardLocator(
                     }
                     continue
                 }
+                acceptedRead = read
                 rank = max(
                     yoloConf * (0.45f + 0.55f * readMeanConf) + (if (readValidPl) 0.25f else 0.0f),
                     yoloConf * 0.35f + gridScore * 0.25f + readMeanConf * 0.25f + (if (readValidPl) 0.15f else 0.0f),
@@ -332,6 +337,7 @@ class YoloBoardLocator(
                 bestMeanConf = readMeanConf
                 bestPieceCount = readPieces
                 bestValidPlacement = readValidPl
+                bestRead = acceptedRead
             }
         }
 
@@ -359,6 +365,8 @@ class YoloBoardLocator(
                 latencyMs = lastLatencyMs,
                 provider = backend.providerName,
                 lowPieceConfidenceHint = lowPieceHint,
+                initialRead = if (!lowPieceHint) bestRead else null,
+                gridScore = bestGridScore,
             )
         }
 
@@ -393,6 +401,7 @@ class YoloBoardLocator(
         val extraInfo = buildString {
             append(" maxYoloConf=").append("%.3f".format(java.util.Locale.US, lastMaxRawConfidence))
             append(" meanLuma=").append("%.1f".format(java.util.Locale.US, frameStats.meanLuma))
+            append(" p95Luma=").append(frameStats.p95Luma)
             append(" maxLuma=").append(frameStats.maxLuma)
             if (frameStats.isBlankOrSecureBlocked) {
                 append(" BLANK_OR_SECURE_FRAME (FLAG_SECURE / ColorOS Screen-Share Protection)")

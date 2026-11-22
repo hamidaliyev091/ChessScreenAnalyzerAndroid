@@ -188,4 +188,31 @@ class VisionDiagnosticsTest {
         assertEquals(12345L, entry?.sizeBytes)
         assertEquals("ABCDEF", entry?.sha256)
     }
+
+    @Test
+    fun `sampleFrameLuminanceStats detects near-black FLAG_SECURE frame with lit top HUD strip`() {
+        val width = 144
+        val height = 320
+        val buf = ByteBuffer.allocateDirect(width * height * 4)
+        // Lit status/HUD top bar (< 10% height, y in 0..19) while board center is black (meanLuma ~ 1.4, maxLuma = 20)
+        for (y in 0 until 20) {
+            for (x in 0 until width) {
+                val off = (y * width + x) * 4
+                buf.put(off, 20.toByte())
+                buf.put(off + 1, 20.toByte())
+                buf.put(off + 2, 20.toByte())
+                buf.put(off + 3, 255.toByte())
+            }
+        }
+        val stats = VisionPreprocessor.sampleFrameLuminanceStats(
+            rgba = buf,
+            imgWidth = width,
+            imgHeight = height,
+            rowStride = width * 4,
+            pixelStride = 4,
+        )
+        assertTrue(stats.isBlankOrSecureBlocked)
+        assertTrue(stats.p95Luma < 12)
+        assertTrue(stats.meanLuma < 2.5f)
+    }
 }

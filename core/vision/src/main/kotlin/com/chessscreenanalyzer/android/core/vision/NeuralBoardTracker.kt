@@ -45,6 +45,8 @@ class NeuralBoardTracker(
         private set
     var lastLatencyMs: Float = 0f
         private set
+    var lastRawRead: NeuralBoardRead? = null
+        private set
     private var expectedPromotion: Char? = null
     private var pendingJumpKey: String? = null
     private var pendingJumpCount: Int = 0
@@ -90,6 +92,7 @@ class NeuralBoardTracker(
         lastPieceChars = null
         lastConfidence = 0f
         lastSquareConfidences = List(64) { 0f }
+        lastRawRead = null
         expectedPromotion = null
         pendingJumpKey = null
         pendingJumpCount = 0
@@ -155,6 +158,7 @@ class NeuralBoardTracker(
     fun detectFromRead(read: NeuralBoardRead?): String? {
         if (read == null) return null
 
+        lastRawRead = read
         resolvedOrientation = read.resolvedOrientation
         lastConfidence = read.meanConfidence
         lastSquareConfidences = read.squareConfidences
@@ -346,8 +350,14 @@ class NeuralBoardTracker(
             fallbackOrientation = resolvedOrientation,
             sourceIsBgr = sourceIsBgr,
         )
+        if (read != null) {
+            lastRawRead = read
+        }
         return isMovePlayed(read, fromSq, toSq)
     }
+
+    fun isMovePlayedFromLastRead(fromSq: String, toSq: String): Boolean =
+        isMovePlayed(lastRawRead, fromSq, toSq)
 
     fun isMovePlayed(read: NeuralBoardRead?, fromSq: String, toSq: String): Boolean {
         if (read == null) return false

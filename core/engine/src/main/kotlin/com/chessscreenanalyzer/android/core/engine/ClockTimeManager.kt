@@ -52,19 +52,19 @@ object ClockTimeManager {
             )
         }
 
-        val (movetimeMs, maxDepth) = when {
+        val (movetimeMs, maxDepth, settleMs) = when {
             config.speedProfile == SpeedProfile.NORMAL ||
                 !config.adaptiveClockEnabled ||
                 myTimeMs == null ||
-                myTimeMs > 180_000L -> config.analysisTimeMs to config.analysisDepth
-            myTimeMs >= 60_000L -> minOf(config.analysisTimeMs, 450L) to minDepth(config.analysisDepth, 14)
-            else -> minOf(config.analysisTimeMs, 200L) to minDepth(config.analysisDepth, 12)
+                myTimeMs > 180_000L -> Triple(config.analysisTimeMs, config.analysisDepth, 320L)
+            myTimeMs >= 60_000L -> Triple(minOf(config.analysisTimeMs, 380L), minDepth(config.analysisDepth, 14), 320L)
+            else -> Triple(minOf(config.analysisTimeMs, 180L), minDepth(config.analysisDepth, 12), 220L)
         }
 
         return ScrambleTimingProfile(
             movetimeMs = movetimeMs,
             maxDepth = maxDepth,
-            verifyInitialSettleMs = 320L,
+            verifyInitialSettleMs = settleMs,
             tapDurationMs = 50L,
             interTapDelayMs = 95L,
             stabilityFramesRequired = config.stabilityFrames,

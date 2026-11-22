@@ -95,6 +95,13 @@ object AccessibilityBridge {
         return pkg == "android" ||
             pkg == "com.android.systemui" ||
             pkg == "com.oplus.uxdesign" ||
+            pkg == "com.oplus.screenshot" ||
+            pkg == "com.coloros.screenshot" ||
+            pkg == "com.oneplus.screenshot" ||
+            pkg == "com.miui.screenshot" ||
+            pkg == "com.samsung.android.app.smartcapture" ||
+            pkg == "com.google.android.markup" ||
+            pkg.contains("screenshot") ||
             pkg.contains(".inputmethod.") ||
             pkg.contains("honeyboard")
     }

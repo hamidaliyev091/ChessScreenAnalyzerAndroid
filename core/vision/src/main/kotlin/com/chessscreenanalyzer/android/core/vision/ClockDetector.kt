@@ -9,6 +9,11 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
+enum class ClockPolarity {
+    LIGHT_ON_DARK,
+    DARK_ON_LIGHT,
+}
+
 /**
  * Pure-Kotlin, zero-native-dependency on-device chess clock & turn detector.
  *
@@ -16,8 +21,8 @@ import kotlin.math.min
  * active vs. inactive pill background highlight/saturation between top (opponent) and
  * bottom (player) clock bands relative to the locked `boardRect`.
  *
- * Layer 2: Segments digital clock characters (`0-9`, `:`, `.`) via adaptive contrast
- * binarization and `8x12` template matching to parse `MM:SS` / `SS.d` remaining time.
+ * Layer 2: Segments digital clock characters (`0-9`, `:`, `.`) via dual-polarity adaptive
+ * contrast binarization and `8x12` template matching to parse `MM:SS` / `SS.d` remaining time.
  */
 class ClockDetector(
     private val tickWindowMs: Long = 1500L,
@@ -27,6 +32,8 @@ class ClockDetector(
         val formatted: String?,
         val bgLuma: Float,
         val greenExcess: Float,
+        val redExcess: Float,
+        val polarity: ClockPolarity,
         val signature: IntArray?,
         val score: Float,
     )
@@ -43,10 +50,14 @@ class ClockDetector(
     private var consecutiveSelfZeroFrames: Int = 0
     private var consecutiveOpponentZeroFrames: Int = 0
 
+    var lastDiagnosticMessage: String = ""
+        private set
+
     @Synchronized
     fun reset() {
         history.clear()
         resetZeroCounters()
+        lastDiagnosticMessage = ""
     }
 
     private fun resetZeroCounters() {
@@ -67,6 +78,7 @@ class ClockDetector(
     ): ClockSnapshot {
         if (imgWidth <= 0 || imgHeight <= 0 || pixelStride < 3 || !boardRect.isValid) {
             resetZeroCounters()
+            lastDiagnosticMessage = "topRaw=— botRaw=— topPol=— botPol=— myMs=null oppMs=null turn=UNKNOWN flag=NONE"
             return ClockSnapshot()
         }
 
@@ -80,6 +92,7 @@ class ClockDetector(
 
         if (x1 - x0 < 32 || (topY1 - topY0) < 14 || (botY1 - botY0) < 14) {
             resetZeroCounters()
+            lastDiagnosticMessage = "topRaw=— botRaw=— topPol=— botPol=— myMs=null oppMs=null turn=UNKNOWN flag=NONE"
             return ClockSnapshot()
         }
 
@@ -89,6 +102,7 @@ class ClockDetector(
         // Require both opponent and player clocks so untimed bot games never trigger false clock states
         if (topReading == null || bottomReading == null) {
             resetZeroCounters()
+            lastDiagnosticMessage = "topRaw=${topReading?.formatted ?: "—"} botRaw=${bottomReading?.formatted ?: "—"} topPol=${topReading?.polarity ?: "—"} botPol=${bottomReading?.polarity ?: "—"} myMs=null oppMs=null turn=UNKNOWN flag=NONE"
             return ClockSnapshot()
         }
 
@@ -137,6 +151,8 @@ class ClockDetector(
                 bottomSig = bottomReading.signature,
             ),
         )
+
+        lastDiagnosticMessage = "topRaw=${topReading.formatted ?: "—"} botRaw=${bottomReading.formatted ?: "—"} topPol=${topReading.polarity} botPol=${bottomReading.polarity} myMs=$myTimeMs oppMs=$oppTimeMs turn=$turnState flag=$confirmedFlagReason"
 
         return ClockSnapshot(
             myTimeMs = myTimeMs,
@@ -193,6 +209,11 @@ class ClockDetector(
         if (greenDelta >= 12f) return ClockTurnState.MY_CLOCK_ACTIVE
         if (greenDelta <= -12f) return ClockTurnState.OPPONENT_CLOCK_ACTIVE
 
+        // Flagged / low-time maroon pill vs neutral dark box
+        val redDelta = bottom.redExcess - top.redExcess
+        if (redDelta >= 14f) return ClockTurnState.MY_CLOCK_ACTIVE
+        if (redDelta <= -14f) return ClockTurnState.OPPONENT_CLOCK_ACTIVE
+
         // Chess.com active bright/high-contrast pill vs dimmed inactive pill
         val lumaDelta = bottom.bgLuma - top.bgLuma
         if (lumaDelta >= 24f) return ClockTurnState.MY_CLOCK_ACTIVE
@@ -245,7 +266,7 @@ class ClockDetector(
                 if (luma > maxL) maxL = luma
                 y += colStepY
             }
-            if (maxL - minL >= 45) {
+            if (maxL - minL >= 32) {
                 activeCol[dx] = true
             }
         }
@@ -289,6 +310,10 @@ class ClockDetector(
         return best
     }
 
+    private data class BgSample(val r: Int, val g: Int, val b: Int, val luma: Int)
+
+    private data class GlyphBox(val x0: Int, val y0: Int, val x1: Int, val y1: Int)
+
     private fun parseCluster(
         rgba: ByteBuffer,
         rowStride: Int,
@@ -320,7 +345,7 @@ class ClockDetector(
                 val g = rgba.get(off + 1).toInt() and 0xFF
                 val b = rgba.get(off + if (sourceIsBgr) 0 else 2).toInt() and 0xFF
                 val luma = (77 * r + 150 * g + 29 * b) ushr 8
-                if (prevL >= 0 && abs(luma - prevL) >= 35) {
+                if (prevL >= 0 && abs(luma - prevL) >= 28) {
                     transitions++
                     if (x < rowFirstX) rowFirstX = x
                     if (x > rowLastX) rowLastX = x
@@ -336,11 +361,8 @@ class ClockDetector(
         }
         if (textY0 > textY1 || textX0 >= textX1) return null
 
-        // Sample pill interior background just above and below the text baseline (strictly inside pill padding)
-        var sumR = 0L
-        var sumG = 0L
-        var sumB = 0L
-        var bgCount = 0
+        // Collect pill interior padding samples from top/bottom rows and side margins around text
+        val samples = ArrayList<BgSample>(128)
         val topSampleY = (textY0 - 2).coerceAtLeast(cy0)
         val botSampleY = (textY1 + 2).coerceAtMost(cy1 - 1)
         val sampleRows = intArrayOf(topSampleY, botSampleY)
@@ -348,12 +370,109 @@ class ClockDetector(
             var sx = cx0
             while (sx < cx1) {
                 val off = sy * rowStride + sx * pixelStride
-                sumR += rgba.get(off + if (sourceIsBgr) 2 else 0).toInt() and 0xFF
-                sumG += rgba.get(off + 1).toInt() and 0xFF
-                sumB += rgba.get(off + if (sourceIsBgr) 0 else 2).toInt() and 0xFF
-                bgCount++
+                val r = rgba.get(off + if (sourceIsBgr) 2 else 0).toInt() and 0xFF
+                val g = rgba.get(off + 1).toInt() and 0xFF
+                val b = rgba.get(off + if (sourceIsBgr) 0 else 2).toInt() and 0xFF
+                val luma = (77 * r + 150 * g + 29 * b) ushr 8
+                samples.add(BgSample(r, g, b, luma))
                 sx += 2
             }
+        }
+        val padLeftX1 = (textX0 - 2).coerceAtLeast(cx0)
+        val padRightX0 = (textX1 + 2).coerceAtMost(cx1)
+        var py = textY0
+        while (py <= textY1) {
+            val rowOff = py * rowStride
+            var sx = cx0
+            while (sx < padLeftX1) {
+                val off = rowOff + sx * pixelStride
+                val r = rgba.get(off + if (sourceIsBgr) 2 else 0).toInt() and 0xFF
+                val g = rgba.get(off + 1).toInt() and 0xFF
+                val b = rgba.get(off + if (sourceIsBgr) 0 else 2).toInt() and 0xFF
+                val luma = (77 * r + 150 * g + 29 * b) ushr 8
+                samples.add(BgSample(r, g, b, luma))
+                sx += 2
+            }
+            sx = padRightX0
+            while (sx < cx1) {
+                val off = rowOff + sx * pixelStride
+                val r = rgba.get(off + if (sourceIsBgr) 2 else 0).toInt() and 0xFF
+                val g = rgba.get(off + 1).toInt() and 0xFF
+                val b = rgba.get(off + if (sourceIsBgr) 0 else 2).toInt() and 0xFF
+                val luma = (77 * r + 150 * g + 29 * b) ushr 8
+                samples.add(BgSample(r, g, b, luma))
+                sx += 2
+            }
+            py += 2
+        }
+        if (samples.isEmpty()) return null
+        samples.sortBy { it.luma }
+
+        val lightOnDark = tryParseClusterWithPolarity(
+            rgba = rgba,
+            rowStride = rowStride,
+            pixelStride = pixelStride,
+            cx0 = cx0,
+            cy0 = cy0,
+            cx1 = cx1,
+            cy1 = cy1,
+            textY0 = textY0,
+            textY1 = textY1,
+            sourceIsBgr = sourceIsBgr,
+            samples = samples,
+            polarity = ClockPolarity.LIGHT_ON_DARK,
+        )
+        val darkOnLight = tryParseClusterWithPolarity(
+            rgba = rgba,
+            rowStride = rowStride,
+            pixelStride = pixelStride,
+            cx0 = cx0,
+            cy0 = cy0,
+            cx1 = cx1,
+            cy1 = cy1,
+            textY0 = textY0,
+            textY1 = textY1,
+            sourceIsBgr = sourceIsBgr,
+            samples = samples,
+            polarity = ClockPolarity.DARK_ON_LIGHT,
+        )
+        return when {
+            lightOnDark == null -> darkOnLight
+            darkOnLight == null -> lightOnDark
+            darkOnLight.score > lightOnDark.score -> darkOnLight
+            else -> lightOnDark
+        }
+    }
+
+    private fun tryParseClusterWithPolarity(
+        rgba: ByteBuffer,
+        rowStride: Int,
+        pixelStride: Int,
+        cx0: Int,
+        cy0: Int,
+        cx1: Int,
+        cy1: Int,
+        textY0: Int,
+        textY1: Int,
+        sourceIsBgr: Boolean,
+        samples: List<BgSample>,
+        polarity: ClockPolarity,
+    ): BandReading? {
+        val sampleRange = if (polarity == ClockPolarity.LIGHT_ON_DARK) {
+            0 until max(1, (samples.size + 1) / 2)
+        } else {
+            (samples.size / 2) until samples.size
+        }
+        var sumR = 0L
+        var sumG = 0L
+        var sumB = 0L
+        var bgCount = 0
+        for (i in sampleRange) {
+            val s = samples[i]
+            sumR += s.r
+            sumG += s.g
+            sumB += s.b
+            bgCount++
         }
         if (bgCount == 0) return null
         val bgR = (sumR / bgCount).toInt()
@@ -361,8 +480,8 @@ class ClockDetector(
         val bgB = (sumB / bgCount).toInt()
         val bgLuma = (77 * bgR + 150 * bgG + 29 * bgB) / 256f
         val greenExcess = bgG - max(bgR, bgB).toFloat()
+        val redExcess = bgR - max(bgG, bgB).toFloat()
 
-        // Binarize foreground glyph pixels strictly within the pill's cluster bounds
         val binX0 = cx0
         val binX1 = cx1 - 1
         val binW = (binX1 - binX0 + 1).coerceAtLeast(1)
@@ -370,7 +489,7 @@ class ClockDetector(
         val binY1 = textY1.coerceAtMost(cy1 - 1)
         val binH = (binY1 - binY0 + 1).coerceAtLeast(1)
         val fg = BooleanArray(binW * binH)
-        val colCounts = IntArray(binW)
+        var fgTotal = 0
         for (dy in 0 until binH) {
             val y = binY0 + dy
             val rowOff = y * rowStride
@@ -381,16 +500,45 @@ class ClockDetector(
                 val b = rgba.get(off + if (sourceIsBgr) 0 else 2).toInt() and 0xFF
                 val luma = (77 * r + 150 * g + 29 * b) ushr 8
                 val maxChDiff = max(abs(r - bgR), max(abs(g - bgG), abs(b - bgB)))
-                val contrast = abs(luma - bgLuma) + 0.35f * maxChDiff
-                if (contrast >= 38f) {
+                val signedDiff = if (polarity == ClockPolarity.LIGHT_ON_DARK) {
+                    luma - bgLuma
+                } else {
+                    bgLuma - luma
+                }
+                if (signedDiff >= 26f || (signedDiff >= 18f && maxChDiff >= 36)) {
                     fg[dy * binW + dx] = true
-                    colCounts[dx]++
+                    fgTotal++
+                }
+            }
+        }
+        if (fgTotal == 0 || fgTotal.toFloat() / (binW * binH).toFloat() > 0.78f) {
+            return null
+        }
+
+        // Strip full-width horizontal border rows (>85% active pixels) before segmentation
+        val maxRowFg = (binW * 85) / 100
+        for (dy in 0 until binH) {
+            val rowOff = dy * binW
+            var rowCount = 0
+            for (dx in 0 until binW) {
+                if (fg[rowOff + dx]) rowCount++
+            }
+            if (rowCount > maxRowFg) {
+                for (dx in 0 until binW) {
+                    fg[rowOff + dx] = false
                 }
             }
         }
 
+        val colCounts = IntArray(binW)
+        for (dy in 0 until binH) {
+            val rowOff = dy * binW
+            for (dx in 0 until binW) {
+                if (fg[rowOff + dx]) colCounts[dx]++
+            }
+        }
+
         // Segment horizontal glyph boxes
-        data class GlyphBox(val x0: Int, val y0: Int, val x1: Int, val y1: Int)
         val rawBoxes = ArrayList<GlyphBox>(12)
         var inGlyph = false
         var gx0 = 0
@@ -442,12 +590,12 @@ class ClockDetector(
             }
         }
 
-        // Filter to main text baseline and recognize ':', '.', and '0'..'9'
+        // Filter to main text baseline and recognize ':', '.', smaller tenths, and '0'..'9'
         val filtered = boxes.filter { box ->
             val bh = box.y1 - box.y0 + 1
             val bw = box.x1 - box.x0 + 1
             bw >= 1 && bh >= 2 && (
-                bh >= (medianH * 0.55f).toInt() ||
+                bh >= max(5, (medianH * 0.40f).toInt()) ||
                     isDotBox(box.x0, box.y0, box.x1, box.y1, medianH) ||
                     (bw <= (bh * 0.55f).toInt() && isColonBox(fg, binW, box.x0, box.y0, box.x1, box.y1))
                 )
@@ -457,18 +605,25 @@ class ClockDetector(
         val sb = StringBuilder(filtered.size)
         var scoreSum = 0f
         var digitCount = 0
+        var seenDot = false
         for (b in filtered) {
             val bw = b.x1 - b.x0 + 1
             val bh = b.y1 - b.y0 + 1
             if (isDotBox(b.x0, b.y0, b.x1, b.y1, medianH) && bw <= (medianH * 0.45f).toInt()) {
                 sb.append('.')
+                seenDot = true
                 continue
             }
             if (bw <= (bh * 0.55f).toInt() && isColonBox(fg, binW, b.x0, b.y0, b.x1, b.y1)) {
                 sb.append(':')
                 continue
             }
-            if (bh < (medianH * 0.65f).toInt()) continue
+            val minDigitH = if (seenDot) {
+                max(5, (medianH * 0.40f).toInt())
+            } else {
+                (medianH * 0.60f).toInt()
+            }
+            if (bh < minDigitH) continue
             val (ch, sim) = classifyDigit(fg, binW, b.x0, b.y0, b.x1, b.y1)
             if (sim < 0.35f) continue
             sb.append(ch)
@@ -498,6 +653,8 @@ class ClockDetector(
             formatted = text,
             bgLuma = bgLuma,
             greenExcess = greenExcess,
+            redExcess = redExcess,
+            polarity = polarity,
             signature = sig,
             score = avgScore + digitCount * 0.05f,
         )
@@ -785,7 +942,7 @@ class ClockDetector(
         }
 
         fun parseClockTextToMs(text: String): Long? {
-            val clean = text.trim()
+            val clean = text.trim().trimEnd('.')
             if (clean.isEmpty()) return null
             val parts = clean.split(':')
             return when (parts.size) {
@@ -823,6 +980,11 @@ class ClockDetector(
             bottomActiveGreen: Boolean = false,
             topActiveBright: Boolean = false,
             bottomActiveBright: Boolean = false,
+            topBgRgb: IntArray? = null,
+            topFgRgb: IntArray? = null,
+            bottomBgRgb: IntArray? = null,
+            bottomFgRgb: IntArray? = null,
+            smallTenths: Boolean = false,
         ): ByteBuffer {
             val buf = ByteBuffer.allocateDirect(imgWidth * imgHeight * 4)
             // Neutral dark Obsidian background (#181C24)
@@ -846,12 +1008,13 @@ class ClockDetector(
                 x = pillX,
                 y = topBandY,
                 text = topText,
-                bgRgb = when {
+                bgRgb = topBgRgb ?: when {
                     topActiveGreen -> intArrayOf(38, 108, 52)
                     topActiveBright -> intArrayOf(235, 238, 244)
                     else -> intArrayOf(42, 46, 54)
                 },
-                fgRgb = if (topActiveBright) intArrayOf(24, 28, 36) else intArrayOf(240, 244, 248),
+                fgRgb = topFgRgb ?: if (topActiveBright) intArrayOf(24, 28, 36) else intArrayOf(240, 244, 248),
+                smallTenths = smallTenths,
             )
             drawClockPill(
                 buf = buf,
@@ -860,12 +1023,13 @@ class ClockDetector(
                 x = pillX,
                 y = botBandY,
                 text = bottomText,
-                bgRgb = when {
+                bgRgb = bottomBgRgb ?: when {
                     bottomActiveGreen -> intArrayOf(38, 108, 52)
                     bottomActiveBright -> intArrayOf(235, 238, 244)
                     else -> intArrayOf(42, 46, 54)
                 },
-                fgRgb = if (bottomActiveBright) intArrayOf(24, 28, 36) else intArrayOf(240, 244, 248),
+                fgRgb = bottomFgRgb ?: if (bottomActiveBright) intArrayOf(24, 28, 36) else intArrayOf(240, 244, 248),
+                smallTenths = smallTenths,
             )
             return buf
         }
@@ -879,6 +1043,7 @@ class ClockDetector(
             text: String,
             bgRgb: IntArray,
             fgRgb: IntArray,
+            smallTenths: Boolean = false,
         ) {
             val scale = 2
             val glyphW = TEMPLATE_W * scale
@@ -886,8 +1051,16 @@ class ClockDetector(
             val sepW = 6
             val gap = 4
             var totalW = 24
+            var widthSeenDot = false
             for (ch in text) {
-                totalW += if (ch == ':' || ch == '.') sepW + gap else glyphW + gap
+                totalW += when {
+                    ch == ':' || ch == '.' -> {
+                        if (ch == '.') widthSeenDot = true
+                        sepW + gap
+                    }
+                    smallTenths && widthSeenDot -> TEMPLATE_W + gap
+                    else -> glyphW + gap
+                }
             }
             val pillW = totalW
             val pillH = glyphH + 16
@@ -903,6 +1076,7 @@ class ClockDetector(
 
             var cursorX = x + 12
             val baseY = y + 8
+            var seenDot = false
             for (ch in text) {
                 when (ch) {
                     ':' -> {
@@ -912,9 +1086,12 @@ class ClockDetector(
                     }
                     '.' -> {
                         fillBlock(buf, imgWidth, imgHeight, cursorX + 1, baseY + glyphH - 4, 4, 4, fgRgb)
+                        seenDot = true
                         cursorX += sepW + gap
                     }
                     in '0'..'9' -> {
+                        val dScale = if (smallTenths && seenDot) 1 else scale
+                        val dBaseY = if (smallTenths && seenDot) baseY + glyphH - TEMPLATE_H else baseY
                         val tmpl = DIGIT_STRINGS[ch - '0']
                         for (ty in 0 until TEMPLATE_H) {
                             for (tx in 0 until TEMPLATE_W) {
@@ -923,16 +1100,16 @@ class ClockDetector(
                                         buf = buf,
                                         imgWidth = imgWidth,
                                         imgHeight = imgHeight,
-                                        x0 = cursorX + tx * scale,
-                                        y0 = baseY + ty * scale,
-                                        bw = scale,
-                                        bh = scale,
+                                        x0 = cursorX + tx * dScale,
+                                        y0 = dBaseY + ty * dScale,
+                                        bw = dScale,
+                                        bh = dScale,
                                         rgb = fgRgb,
                                     )
                                 }
                             }
                         }
-                        cursorX += glyphW + gap
+                        cursorX += TEMPLATE_W * dScale + gap
                     }
                 }
             }
