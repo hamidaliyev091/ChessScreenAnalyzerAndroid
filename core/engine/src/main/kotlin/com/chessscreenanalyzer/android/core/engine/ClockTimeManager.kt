@@ -1,6 +1,8 @@
 package com.chessscreenanalyzer.android.core.engine
 
 import com.chessscreenanalyzer.android.core.model.ChessConfig
+import com.chessscreenanalyzer.android.core.model.ScrambleTimingProfile
+import com.chessscreenanalyzer.android.core.model.SpeedProfile
 
 data class AdaptiveSearchBudget(
     val movetimeMs: Long,
@@ -9,36 +11,79 @@ data class AdaptiveSearchBudget(
 )
 
 /**
- * Scales engine search time/depth dynamically based on the player's remaining clock.
+ * Scales engine search time/depth and touch/verification pacing dynamically
+ * based on [ChessConfig.speedProfile] and the player's remaining clock.
  */
 object ClockTimeManager {
+    fun computeTimingProfile(
+        config: ChessConfig,
+        myTimeMs: Long?,
+    ): ScrambleTimingProfile {
+        if (myTimeMs != null &&
+            myTimeMs < 10_000L &&
+            config.speedProfile != SpeedProfile.NORMAL &&
+            (config.adaptiveClockEnabled || config.speedProfile == SpeedProfile.FAST)
+        ) {
+            return ScrambleTimingProfile(
+                movetimeMs = minOf(config.analysisTimeMs, 40L),
+                maxDepth = minDepth(config.analysisDepth, 8),
+                verifyInitialSettleMs = 100L,
+                tapDurationMs = 28L,
+                interTapDelayMs = 22L,
+                stabilityFramesRequired = 1,
+                allowImmediateOccupancyFallback = true,
+            )
+        }
+
+        if (config.speedProfile == SpeedProfile.FAST ||
+            (config.speedProfile == SpeedProfile.AUTO_CLOCK &&
+                config.adaptiveClockEnabled &&
+                myTimeMs != null &&
+                myTimeMs in 10_000L..19_999L)
+        ) {
+            return ScrambleTimingProfile(
+                movetimeMs = minOf(config.analysisTimeMs, 75L),
+                maxDepth = minDepth(config.analysisDepth, 10),
+                verifyInitialSettleMs = 150L,
+                tapDurationMs = 35L,
+                interTapDelayMs = 30L,
+                stabilityFramesRequired = 1,
+                allowImmediateOccupancyFallback = false,
+            )
+        }
+
+        val (movetimeMs, maxDepth) = when {
+            config.speedProfile == SpeedProfile.NORMAL ||
+                !config.adaptiveClockEnabled ||
+                myTimeMs == null ||
+                myTimeMs > 180_000L -> config.analysisTimeMs to config.analysisDepth
+            myTimeMs >= 60_000L -> minOf(config.analysisTimeMs, 450L) to minDepth(config.analysisDepth, 14)
+            else -> minOf(config.analysisTimeMs, 200L) to minDepth(config.analysisDepth, 12)
+        }
+
+        return ScrambleTimingProfile(
+            movetimeMs = movetimeMs,
+            maxDepth = maxDepth,
+            verifyInitialSettleMs = 320L,
+            tapDurationMs = 50L,
+            interTapDelayMs = 95L,
+            stabilityFramesRequired = config.stabilityFrames,
+            allowImmediateOccupancyFallback = false,
+        )
+    }
+
     fun computeBudget(
         config: ChessConfig,
         myTimeMs: Long?,
     ): AdaptiveSearchBudget {
-        if (!config.adaptiveClockEnabled || myTimeMs == null || myTimeMs > 180_000L) {
-            return AdaptiveSearchBudget(
-                movetimeMs = config.analysisTimeMs,
-                depth = config.analysisDepth,
-                isTimeScramble = false,
-            )
-        }
-        return when {
-            myTimeMs >= 60_000L -> AdaptiveSearchBudget(
-                movetimeMs = minOf(config.analysisTimeMs, 450L),
-                depth = if (config.analysisDepth > 0) minOf(config.analysisDepth, 14) else 0,
-                isTimeScramble = false,
-            )
-            myTimeMs >= 20_000L -> AdaptiveSearchBudget(
-                movetimeMs = minOf(config.analysisTimeMs, 200L),
-                depth = if (config.analysisDepth > 0) minOf(config.analysisDepth, 12) else 0,
-                isTimeScramble = false,
-            )
-            else -> AdaptiveSearchBudget(
-                movetimeMs = minOf(config.analysisTimeMs, 75L),
-                depth = if (config.analysisDepth > 0) minOf(config.analysisDepth, 10) else 0,
-                isTimeScramble = true,
-            )
-        }
+        val profile = computeTimingProfile(config, myTimeMs)
+        return AdaptiveSearchBudget(
+            movetimeMs = profile.movetimeMs,
+            depth = profile.maxDepth,
+            isTimeScramble = profile.isTimeScramble,
+        )
     }
+
+    private fun minDepth(configuredDepth: Int, cap: Int): Int =
+        if (configuredDepth > 0) minOf(configuredDepth, cap) else 0
 }

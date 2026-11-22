@@ -12,6 +12,7 @@ import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.GestureStyle
 import com.chessscreenanalyzer.android.core.model.PromotionProfile
 import com.chessscreenanalyzer.android.core.model.ScreenRect
+import com.chessscreenanalyzer.android.core.model.SpeedProfile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -125,5 +126,25 @@ class PreferencesRepositoryTest {
         val repo = PreferencesRepository(ds)
         assertEquals(ChessConfig(), repo.getConfig())
         assertNull(repo.getBoardRegion())
+    }
+
+    @Test
+    fun `speedProfile persists across FAST NORMAL AUTO_CLOCK and legacy json defaults to AUTO_CLOCK`() = runTest {
+        val ds = InMemoryPreferencesDataStore()
+        val repo = PreferencesRepository(ds)
+
+        ds.edit {
+            it[stringPreferencesKey("chess_config_json")] = """{"threads":4,"mode":"autoclick"}"""
+        }
+        assertEquals(SpeedProfile.AUTO_CLOCK, repo.getConfig().speedProfile)
+
+        repo.updateConfig { it.copy(speedProfile = SpeedProfile.FAST) }
+        assertEquals(SpeedProfile.FAST, repo.getConfig().speedProfile)
+
+        repo.updateConfig { it.copy(speedProfile = SpeedProfile.NORMAL) }
+        assertEquals(SpeedProfile.NORMAL, repo.getConfig().speedProfile)
+
+        repo.updateConfig { it.copy(speedProfile = SpeedProfile.AUTO_CLOCK) }
+        assertEquals(SpeedProfile.AUTO_CLOCK, repo.getConfig().speedProfile)
     }
 }

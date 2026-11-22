@@ -39,19 +39,21 @@ Root-free, universal native Android 10–17 (`minSdk = 29`, `targetSdk = 36`, `c
 $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
 $env:ANDROID_HOME = "C:\Users\hamid\AppData\Local\Android\Sdk"
 
-# Run all unit tests across all 9 modules + both flavors
-.\gradlew.bat test testFullDebugUnitTest testSlimDebugUnitTest --console=plain
+# Run all unit tests across all 9 modules sequentially (avoid bundling release/lint/test in one invocation)
+.\gradlew.bat :core:model:test :core:chess:test --console=plain
+.\gradlew.bat testDebugUnitTest --console=plain
+.\gradlew.bat :app:testFullDebugUnitTest --console=plain
 
-# Lint & assemble both full (bundled ONNX models) and slim (SAF runtime model import) APKs
-.\gradlew.bat lintFullDebug assembleFullDebug assembleSlimDebug --console=plain
+# Build signed, R8-minified, 16 KB aligned v1.0.0 release APK & run release lint
+.\gradlew.bat assembleFullRelease --console=plain
+.\gradlew.bat lintFullRelease --console=plain
 
 # Render Jetpack Compose @Preview screens
 & "C:\Users\hamid\AppData\AndroidCLI\android.exe" preview render --component-tree `
   --output "build\compose-preview" "gradle://.?:app@fullDebug" `
   --fqn "com.chessscreenanalyzer.android.ui.screens.DashboardScreenKt.DashboardPreview" `
   --fqn "com.chessscreenanalyzer.android.ui.screens.SettingsScreenKt.SettingsPreview" `
-  --fqn "com.chessscreenanalyzer.android.ui.screens.OnboardingWizardScreenKt.OnboardingPreview" `
-  --fqn "com.chessscreenanalyzer.android.ui.screens.LogConsoleSheetKt.LogConsolePreview"
+  --fqn "com.chessscreenanalyzer.android.ui.screens.OnboardingWizardScreenKt.OnboardingPreview"
 
 # Run instrumented hardware pipeline verification on connected device
 .\gradlew.bat connectedFullDebugAndroidTest --console=plain
@@ -75,3 +77,6 @@ $env:ANDROID_HOME = "C:\Users\hamid\AppData\Local\Android\Sdk"
 - **Clock safety, turn override, HUD sync & watchdogs:** `ClockTurnState.OPPONENT_CLOCK_ACTIVE` expires after `2.5 s` and only guards same-board false turn flips — never blocking `canExecuteAutoclickMove` on confirmed moves or Double-Arm (`< 3 s`) / `Resync` turn overrides. `AnalysisStateMachine` includes `8 s` gesture timeouts in `CLICKING`, bounded engine timeouts in `ANALYZING`, `forceSyncFen` after occupancy-fallback `VERIFYING`, and a 2-frame premove flicker guard; `FloatingHudPillView` syncs `"Resume"` and suppresses crimson `"ARMED"` when paused or locked.
 - **Accessibility status normalization:** `AccessibilityStatusHelper` (`:service:autoclick`) matches both short (`pkg/.Class`) and full (`pkg/pkg.Class`) `ComponentName` formats in `Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES`, separating `"Enabled (binding…)"` from `"Open Accessibility"` without calling `disableSelf()`.
 - **Mobile pawn promotion (`c7c8q`), settle & loud auto-disarm:** `PromotionCoordinator` waits `360 ms` post-move settle, taps promotion slots with an `85 ms` dead-center `tapPromotionPoint` stroke (never re-clicking `fromSq`), prioritizes vertical slot 0 for Queen on portrait boards, `AnalysisStateMachine` waits `320 ms` (`verifyInitialSettleMs`) before normal-move `VERIFYING`, and `OverlayCoordinator.notifyAutoDisarmAlert` triggers vibration + amber `⚠ PAUSED` / `⚠ Verify failed` HUD alert on `autoplayLocked`.
+- **v1.0.0 Game-Over Auto-Pause & Auto-Clear:** `ClockDetector` debounces `00:00` / `00:00.0` / `0:00` / `0:00.0` / `0.0` flags across 2 consecutive frames (suppressing dual-zero pre-game placeholders and unreadable frames) into `ClockSnapshot.confirmedFlagReason: GameOverReason`. `AnalysisStateMachine` also checks `ChessBoard.isCheckmate()`, `isStalemate()`, and `isInsufficientMaterial()` across `IDLE`, `CALIBRATE`, `DETECTED_MOVE`, `ANALYZING`, `SHOWING_OVERLAY`, `CLICKING`, and every `VERIFYING` poll, calling `enterGameOver()` to cleanly disarm (`autoplayLocked = false`, 0 retry clicks, 0 `notifyAutoDisarmAlert` error vibrations), cancel active analysis, clear overlays, and show a calm neutral/slate `"Game Over"` badge on `FloatingHudPillView` / `DashboardScreen`. `gameOverReason` auto-clears after 2 consecutive `STARTING_BOARD_FEN` frames or explicit `Detect` / `Resync` / `Arm` (preserving terminal state before turn-flip in `runResync()`).
+- **v1.0.0 Sub-20 s Scramble & Sub-10 s Ultra-Bullet Pacing (`SpeedProfile` / `ScrambleTimingProfile`):** `ChessConfig.speedProfile` (`AUTO_CLOCK` default, `NORMAL`, `FAST`) drives `ClockTimeManager.computeTimingProfile()` across `NORMAL` (`320 ms` settle, `50 ms` tap / `95 ms` inter-tap), `SCRAMBLE` (`10–20 s` or `FAST`: `75 ms / d10`, `0 ms` move delay, `150 ms` settle, `35 ms` tap / `30 ms` inter-tap, `1`-frame stability at `conf >= 0.90f`), and `ULTRA_BULLET` (`< 10 s`: `40 ms / d8`, `100 ms` settle, `28 ms` tap / `22 ms` inter-tap, `pollIndex = 0` occupancy fallback for non-promotions). `PromotionCoordinator` strictly preserves `360 ms` settle and `85 ms` `tapPromotionPoint` even in `ULTRA_BULLET`.
+- **v1.0.0 Signed R8 Release, ProGuard & ColorOS Resilience:** `OnboardingWizardScreen` surfaces a dedicated `ColorOS / OEM Accessibility Survival` card (`Phone Manager → Block suspicious app activities`, `Keep it on`, in-app `Stop & Exit` / HUD `✕` vs. `Force Stop`). `app/build.gradle.kts` (`versionCode = 10000`, `versionName = "1.0.0"`) enables `isMinifyEnabled = true` and `isShrinkResources = true` with `app/proguard-rules.pro` keeping `ai.onnxruntime.**`, `NativeVisionPrep` JNI, manifest services/`OverlayCoordinator*`/`MainAppViewModel`, Kotlinx Serialization serializers/enums, AndroidX DataStore Protobuf messages, and Coroutines dispatchers, while retaining `jniLibs.useLegacyPackaging = true` and 16 KB (`0x4000`) alignment across all 7 `arm64-v8a` `.so` libraries. Release signing reads `RELEASE_STORE_FILE`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD` from gitignored `local.properties` or environment variables (local keystore at gitignored `keystore/chess_analyzer_release.jks`; zero secrets tracked in Git). Verified v1.0.0 metrics: `135` unit tests (`0` failures across 9 modules) and `324.80 MB` (`309.76 MiB`) v3-signed `app-full-release.apk` (down from `386.80 MB` debug).

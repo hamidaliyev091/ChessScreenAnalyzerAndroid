@@ -85,3 +85,25 @@ enum class ClockTurnState {
     OPPONENT_CLOCK_ACTIVE,
     UNKNOWN,
 }
+
+@Serializable
+enum class GameOverReason {
+    NONE,
+    FLAGGED_SELF,
+    FLAGGED_OPPONENT,
+    CHECKMATE,
+    STALEMATE,
+    INSUFFICIENT_MATERIAL,
+}
+
+@Serializable
+enum class SpeedProfile(val id: String) {
+    AUTO_CLOCK("auto_clock"),
+    NORMAL("normal"),
+    FAST("fast");
+
+    companion object {
+        fun fromId(id: String?): SpeedProfile =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: AUTO_CLOCK
+    }
+}

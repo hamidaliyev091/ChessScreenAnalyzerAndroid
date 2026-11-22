@@ -275,6 +275,7 @@ class AppContainer(context: Context) {
                     armed = telemetry.autoclickArmed,
                     orientation = config.orientation,
                     boardRegion = region,
+                    gameOverReason = telemetry.gameOverReason,
                 )
             }
         }

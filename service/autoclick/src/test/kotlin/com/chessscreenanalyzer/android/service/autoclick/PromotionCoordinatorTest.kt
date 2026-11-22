@@ -8,6 +8,7 @@ import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.GestureStyle
 import com.chessscreenanalyzer.android.core.model.PromotionProfile
+import com.chessscreenanalyzer.android.core.model.ScrambleTimingProfile
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import com.chessscreenanalyzer.android.core.vision.BoardReaderBackend
 import com.chessscreenanalyzer.android.core.vision.FenifyBoardReader
@@ -420,5 +421,101 @@ class PromotionCoordinatorTest {
         assertEquals(250f, dispatched[2].startX, 1f)
         assertEquals(50f, dispatched[2].startY, 1f)
         assertEquals(GestureExecutor.PROMO_TAP_DURATION_MS, dispatched[2].durationMs)
+    }
+
+    @Test
+    fun ultraBulletTimingSpeedsNormalMovesWhilePromotionKeepsStandardPacingAnd360msSettle() = runTest {
+        val ultraTiming = ScrambleTimingProfile(
+            movetimeMs = 40L,
+            maxDepth = 8,
+            verifyInitialSettleMs = 100L,
+            tapDurationMs = 28L,
+            interTapDelayMs = 22L,
+            stabilityFramesRequired = 1,
+            allowImmediateOccupancyFallback = true,
+        )
+
+        // 1. Non-promotion move under ULTRA_BULLET uses 28ms tap, 22ms pause, skips jitter
+        val normalDispatched = mutableListOf<Pair<Long, GestureStrokeSpec>>()
+        val normalExec = GestureExecutor(
+            dispatcher = GestureDispatcher { p1, _ ->
+                normalDispatched.add(testScheduler.currentTime to p1)
+                true
+            },
+            random = Random(3),
+        ).apply { setArmed(true) }
+        val normalCoord = PromotionCoordinator(
+            gestureExecutor = normalExec,
+            clockMs = { testScheduler.currentTime },
+        )
+        val tNormalStart = testScheduler.currentTime
+        val normalRes = normalCoord.executeMove(
+            fromSq = "e2",
+            toSq = "e4",
+            promotion = null,
+            frameSource = null,
+            reader = null,
+            preBoardFen = null,
+            region = region,
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            config = ChessConfig(gestureStyle = GestureStyle.TAP_TAP, jitterMs = 300, pixelJitter = 0),
+            timingProfile = ultraTiming,
+        )
+        assertEquals(MoveDispatchStatus.LANDED_OR_CLICKED, normalRes.status)
+        assertEquals(2, normalDispatched.size)
+        assertEquals(tNormalStart, normalDispatched[0].first)
+        assertEquals(28L, normalDispatched[0].second.durationMs)
+        assertEquals(28L, normalDispatched[1].second.durationMs)
+        assertEquals(22L, normalDispatched[1].first - normalDispatched[0].first)
+
+        // 2. Promotion move under ULTRA_BULLET MUST ignore timingProfile for primary move,
+        // preserve DEFAULT_SETTLE_DELAY_MS (360ms), and keep PROMO_TAP_DURATION_MS (85ms)
+        val promoDispatched = mutableListOf<Pair<Long, GestureStrokeSpec>>()
+        val promoExec = GestureExecutor(
+            dispatcher = GestureDispatcher { p1, _ ->
+                promoDispatched.add(testScheduler.currentTime to p1)
+                true
+            },
+            random = Random(3),
+        ).apply { setArmed(true) }
+        val promoCoord = PromotionCoordinator(
+            gestureExecutor = promoExec,
+            displayGeometryProvider = { DisplayGeometry(800, 1600, 2.5f) },
+            clockMs = { testScheduler.currentTime },
+        )
+        val preFen = "8/4K3/8/1B6/6b1/4k3/6p1/8 b - - 3 36"
+        val base = FenValidator.parseFenPlacement(preFen)!!
+        val lichessPieces = base.toMutableList().apply {
+            this[FenValidator.squareToIndex("g1")] = 'q'
+            this[FenValidator.squareToIndex("g2")] = 'n'
+            this[FenValidator.squareToIndex("g3")] = 'r'
+            this[FenValidator.squareToIndex("g4")] = 'b'
+        }
+        val pickerFrame = solidRgbaFrame(130, mapOf((0 to 1) to 220, (1 to 1) to 220, (2 to 1) to 220, (3 to 1) to 220))
+        val promoRes = promoCoord.executeMove(
+            fromSq = "g2",
+            toSq = "g1",
+            promotion = 'n',
+            frameSource = ScriptedFrameSource(listOf(solidRgbaFrame(130), pickerFrame)),
+            reader = FenifyBoardReader(ScriptedPromoBackend(listOf(ScriptedPromoBackend.fromFenOrPieces(lichessPieces)))),
+            preBoardFen = preFen,
+            region = region,
+            orientation = BoardOrientation.BLACK_BOTTOM,
+            config = ChessConfig(gestureStyle = GestureStyle.TAP_TAP, jitterMs = 0, pixelJitter = 0),
+            timingProfile = ultraTiming,
+        )
+        assertEquals(MoveDispatchStatus.LANDED_OR_CLICKED, promoRes.status)
+        assertEquals(3, promoDispatched.size)
+        assertEquals(GestureExecutor.TAP_DURATION_MS, promoDispatched[0].second.durationMs)
+        assertEquals(GestureExecutor.TAP_DURATION_MS, promoDispatched[1].second.durationMs)
+        assertTrue(
+            "Promotion primary move pause must stay 75..115ms, got ${promoDispatched[1].first - promoDispatched[0].first}",
+            (promoDispatched[1].first - promoDispatched[0].first) in 75L..115L,
+        )
+        assertEquals(
+            PromotionCoordinator.DEFAULT_SETTLE_DELAY_MS,
+            promoDispatched[2].first - promoDispatched[1].first,
+        )
+        assertEquals(GestureExecutor.PROMO_TAP_DURATION_MS, promoDispatched[2].second.durationMs)
     }
 }

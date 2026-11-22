@@ -6,6 +6,7 @@ import com.chessscreenanalyzer.android.core.controller.ScreenFrameSource
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.PromotionProfile
+import com.chessscreenanalyzer.android.core.model.ScrambleTimingProfile
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import com.chessscreenanalyzer.android.core.vision.FenifyBoardReader
 import kotlinx.coroutines.flow.StateFlow
@@ -59,6 +60,7 @@ class AndroidMoveDispatcher(
         orientation: BoardOrientation,
         config: ChessConfig,
         profileOverride: PromotionProfile?,
+        timingProfile: ScrambleTimingProfile?,
     ): MoveDispatchResult = promotionCoordinator.executeMove(
         fromSq = fromSq,
         toSq = toSq,
@@ -71,6 +73,7 @@ class AndroidMoveDispatcher(
         config = config,
         profileOverride = profileOverride,
         inferredProfile = inferredAppProfile.value,
+        timingProfile = timingProfile,
     )
 
     override suspend fun clickPromotionSlot(

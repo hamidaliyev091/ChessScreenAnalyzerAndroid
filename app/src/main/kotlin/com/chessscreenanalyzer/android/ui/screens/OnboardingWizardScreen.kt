@@ -189,6 +189,8 @@ fun OnboardingWizardScreen(
                 onAction = actions.onOpenAccessibilitySettings,
             )
 
+            ColorOsAccessibilitySurvivalCard()
+
             WizardStepCard(
                 step = 5,
                 title = "MediaProjection Screen Capture",
@@ -414,7 +416,55 @@ private fun WizardStepCard(
     }
 }
 
-@Preview(showBackground = true, backgroundColor = 0xFF0B0D11, widthDp = 412, heightDp = 1220)
+@Composable
+private fun ColorOsAccessibilitySurvivalCard() {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MatteObsidianColors.CardSurface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, MatteObsidianColors.SubtleBorder),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "ColorOS / OEM Accessibility Survival",
+                    color = MatteObsidianColors.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.5.sp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                )
+                StatusPillBadge(
+                    text = "Keep Alive",
+                    tone = PillTone.AMBER,
+                    showDot = false,
+                )
+            }
+            Text(
+                text = "• If ColorOS/OxygenOS shows \"Abnormal device control\" or \"Turn off Accessibility\", open Phone Manager → Block suspicious app activities and disable or whitelist the app, then tap Keep it on on any one-time prompt.",
+                color = MatteObsidianColors.TextSecondary,
+                fontSize = 11.5.sp,
+            )
+            Text(
+                text = "• Always close the app using in-app Stop & Exit or HUD ✕ — avoid Android Force Stop, which resets Accessibility permissions.",
+                color = MatteObsidianColors.TextSecondary,
+                fontSize = 11.5.sp,
+            )
+        }
+    }
+}
+
+@Preview(showBackground = true, backgroundColor = 0xFF0B0D11, widthDp = 412, heightDp = 2150)
 @Composable
 fun OnboardingPreview() {
     val aosp = OemGuidanceProvider.guidanceFor(OemFamily.AOSP)

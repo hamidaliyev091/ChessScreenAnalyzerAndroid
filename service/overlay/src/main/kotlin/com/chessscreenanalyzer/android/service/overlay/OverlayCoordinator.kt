@@ -8,6 +8,7 @@ import com.chessscreenanalyzer.android.core.model.AnalysisResult
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.FlagSecureMode
+import com.chessscreenanalyzer.android.core.model.GameOverReason
 import com.chessscreenanalyzer.android.core.model.MachineState
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import com.chessscreenanalyzer.android.core.vision.OcclusionStroke
@@ -57,6 +58,19 @@ class OverlayCoordinator(
     private var hudPillView: FloatingHudPillView? = null
     private var hudPillParams: WindowManager.LayoutParams? = null
     private var hudCallbacks: HudActionCallbacks = HudActionCallbacks()
+
+    private data class CachedHudState(
+        val state: MachineState,
+        val evalText: String,
+        val paused: Boolean,
+        val armed: Boolean,
+        val orientation: BoardOrientation,
+        val boardRegion: ScreenRect?,
+        val gameOverReason: GameOverReason,
+    )
+
+    @Volatile
+    private var lastHudState: CachedHudState? = null
 
     private var activeSelectorView: RegionSelectorOverlayView? = null
 
@@ -316,6 +330,17 @@ class OverlayCoordinator(
         runOnMain {
             if (!canDrawOverlays()) return@runOnMain
             ensureHudPillAttached()
+            lastHudState?.let { snap ->
+                hudPillView?.updateHudState(
+                    state = snap.state,
+                    evalText = snap.evalText,
+                    paused = snap.paused,
+                    armed = snap.armed,
+                    orientation = snap.orientation,
+                    boardRegion = snap.boardRegion,
+                    gameOverReason = snap.gameOverReason,
+                )
+            }
             hudPillView?.visibility = android.view.View.VISIBLE
             _hudVisible.value = hudPillView != null
         }
@@ -341,7 +366,17 @@ class OverlayCoordinator(
         armed: Boolean,
         orientation: BoardOrientation,
         boardRegion: ScreenRect?,
+        gameOverReason: GameOverReason = GameOverReason.NONE,
     ) {
+        lastHudState = CachedHudState(
+            state = state,
+            evalText = evalText,
+            paused = paused,
+            armed = armed,
+            orientation = orientation,
+            boardRegion = boardRegion,
+            gameOverReason = gameOverReason,
+        )
         runOnMain {
             hudPillView?.updateHudState(
                 state = state,
@@ -350,6 +385,7 @@ class OverlayCoordinator(
                 armed = armed,
                 orientation = orientation,
                 boardRegion = boardRegion,
+                gameOverReason = gameOverReason,
             )
         }
     }

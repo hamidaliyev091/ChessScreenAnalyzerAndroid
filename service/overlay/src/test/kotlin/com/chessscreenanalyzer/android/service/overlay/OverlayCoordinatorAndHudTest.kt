@@ -2,6 +2,7 @@ package com.chessscreenanalyzer.android.service.overlay
 
 import android.app.Application
 import android.content.Context
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
@@ -14,6 +15,7 @@ import com.chessscreenanalyzer.android.core.model.AnalysisLine
 import com.chessscreenanalyzer.android.core.model.AnalysisResult
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.FlagSecureMode
+import com.chessscreenanalyzer.android.core.model.GameOverReason
 import com.chessscreenanalyzer.android.core.model.MachineState
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import kotlinx.coroutines.CoroutineScope
@@ -24,6 +26,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -306,5 +309,112 @@ class OverlayCoordinatorAndHudTest {
         )
         assertEquals("Resume", hud.getStartPauseButtonTextForTest())
         assertEquals("Arm", hud.getArmButtonTextForTest())
+    }
+
+    @Test
+    fun `FloatingHudPillView renders calm Game Over status distinct from disarm alerts and clears cleanly`() {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val display = ScreenRect(0, 0, 1080, 2400)
+        val board = ScreenRect(40, 600, 1000, 1000)
+        val lp = OverlayWindowManager.createHudPillParams(20, 200, flagSecure = false)
+        val hud = FloatingHudPillView(
+            context = context,
+            windowManager = wm,
+            displayBounds = display,
+            layoutParams = lp,
+        )
+
+        hud.showDisarmAlert("AUTOPLAY PAUSED: verification failed")
+        assertTrue(hud.isDisarmAlertActiveForTest())
+        assertEquals("⚠ Verify failed", hud.getEvalLabelTextForTest())
+        val alertDotColor = hud.getCurrentDotColorForTest()
+        val alertTextColor = hud.getEvalLabelTextColorForTest()
+
+        // Clear alert via Start/Pause click, then enter GameOverReason.FLAGGED_SELF
+        hud.performStartPauseClick()
+        assertFalse(hud.isDisarmAlertActiveForTest())
+
+        hud.updateHudState(
+            state = MachineState.IDLE,
+            evalText = "+0.25",
+            paused = false,
+            armed = false,
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            boardRegion = board,
+            gameOverReason = GameOverReason.FLAGGED_SELF,
+        )
+
+        val slateLabelColor = Color.rgb(203, 213, 225)
+        val slateDotColor = Color.rgb(148, 163, 184)
+        val amberColor = Color.rgb(245, 158, 11)
+        val crimsonColor = Color.rgb(244, 63, 94)
+
+        assertEquals("Game Over", hud.getEvalLabelTextForTest())
+        assertFalse(hud.isDisarmAlertActiveForTest())
+        assertEquals("Arm", hud.getArmButtonTextForTest())
+        assertEquals("Pause", hud.getStartPauseButtonTextForTest())
+        assertEquals(slateLabelColor, hud.getEvalLabelTextColorForTest())
+        assertEquals(slateDotColor, hud.getCurrentDotColorForTest())
+        assertNotEquals(alertDotColor, hud.getCurrentDotColorForTest())
+        assertNotEquals(alertTextColor, hud.getEvalLabelTextColorForTest())
+        assertNotEquals(amberColor, hud.getCurrentDotColorForTest())
+        assertNotEquals(crimsonColor, hud.getCurrentDotColorForTest())
+
+        // Clearing back to GameOverReason.NONE restores normal eval text & emerald dot
+        hud.updateHudState(
+            state = MachineState.IDLE,
+            evalText = "+0.25",
+            paused = false,
+            armed = false,
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            boardRegion = board,
+            gameOverReason = GameOverReason.NONE,
+        )
+        assertEquals("+0.25", hud.getEvalLabelTextForTest())
+        assertFalse(hud.isDisarmAlertActiveForTest())
+        assertEquals(Color.rgb(238, 242, 246), hud.getEvalLabelTextColorForTest())
+        assertEquals(Color.rgb(16, 185, 129), hud.getCurrentDotColorForTest())
+
+        // Verify OverlayCoordinator forwards GameOverReason.CHECKMATE and clears cleanly
+        val coordinator = OverlayCoordinator(
+            context = context,
+            canDrawOverlaysProvider = { true },
+        )
+        coordinator.showHudPill()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        coordinator.updateHudState(
+            state = MachineState.IDLE,
+            evalText = "+1.40",
+            paused = false,
+            armed = true,
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            boardRegion = board,
+            gameOverReason = GameOverReason.CHECKMATE,
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        val attachedPill = coordinator.getHudPillViewForTest()
+        assertNotNull(attachedPill)
+        assertEquals("Game Over", attachedPill!!.getEvalLabelTextForTest())
+        assertFalse(attachedPill.isDisarmAlertActiveForTest())
+        assertEquals("Arm", attachedPill.getArmButtonTextForTest())
+        assertEquals(slateLabelColor, attachedPill.getEvalLabelTextColorForTest())
+        assertEquals(slateDotColor, attachedPill.getCurrentDotColorForTest())
+
+        coordinator.updateHudState(
+            state = MachineState.IDLE,
+            evalText = "0.0",
+            paused = false,
+            armed = false,
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            boardRegion = board,
+            gameOverReason = GameOverReason.NONE,
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("0.0", attachedPill.getEvalLabelTextForTest())
+        assertEquals(Color.rgb(16, 185, 129), attachedPill.getCurrentDotColorForTest())
+
+        coordinator.destroy()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
     }
 }

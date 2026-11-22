@@ -2,6 +2,7 @@ package com.chessscreenanalyzer.android.core.vision
 
 import com.chessscreenanalyzer.android.core.model.ClockSnapshot
 import com.chessscreenanalyzer.android.core.model.ClockTurnState
+import com.chessscreenanalyzer.android.core.model.GameOverReason
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import java.nio.ByteBuffer
 import kotlin.math.abs
@@ -39,10 +40,18 @@ class ClockDetector(
     )
 
     private val history = ArrayDeque<HistorySample>(16)
+    private var consecutiveSelfZeroFrames: Int = 0
+    private var consecutiveOpponentZeroFrames: Int = 0
 
     @Synchronized
     fun reset() {
         history.clear()
+        resetZeroCounters()
+    }
+
+    private fun resetZeroCounters() {
+        consecutiveSelfZeroFrames = 0
+        consecutiveOpponentZeroFrames = 0
     }
 
     @Synchronized
@@ -57,6 +66,7 @@ class ClockDetector(
         nowMs: Long = System.currentTimeMillis(),
     ): ClockSnapshot {
         if (imgWidth <= 0 || imgHeight <= 0 || pixelStride < 3 || !boardRect.isValid) {
+            resetZeroCounters()
             return ClockSnapshot()
         }
 
@@ -69,6 +79,7 @@ class ClockDetector(
         val x1 = boardRect.right.coerceIn(0, imgWidth)
 
         if (x1 - x0 < 32 || (topY1 - topY0) < 14 || (botY1 - botY0) < 14) {
+            resetZeroCounters()
             return ClockSnapshot()
         }
 
@@ -77,7 +88,26 @@ class ClockDetector(
 
         // Require both opponent and player clocks so untimed bot games never trigger false clock states
         if (topReading == null || bottomReading == null) {
+            resetZeroCounters()
             return ClockSnapshot()
+        }
+
+        val myTimeMs = bottomReading.timeMs
+        val oppTimeMs = topReading.timeMs
+        if (myTimeMs == 0L && oppTimeMs != null && oppTimeMs > 0L) {
+            consecutiveSelfZeroFrames++
+            consecutiveOpponentZeroFrames = 0
+        } else if (oppTimeMs == 0L && myTimeMs != null && myTimeMs > 0L) {
+            consecutiveOpponentZeroFrames++
+            consecutiveSelfZeroFrames = 0
+        } else {
+            resetZeroCounters()
+        }
+
+        val confirmedFlagReason = when {
+            consecutiveSelfZeroFrames >= 2 -> GameOverReason.FLAGGED_SELF
+            consecutiveOpponentZeroFrames >= 2 -> GameOverReason.FLAGGED_OPPONENT
+            else -> GameOverReason.NONE
         }
 
         // Prune expired rolling-window samples
@@ -86,10 +116,10 @@ class ClockDetector(
         }
 
         val tickCue = evaluateTickingCue(
-            topTimeMs = topReading?.timeMs,
-            bottomTimeMs = bottomReading?.timeMs,
-            topSig = topReading?.signature,
-            bottomSig = bottomReading?.signature,
+            topTimeMs = oppTimeMs,
+            bottomTimeMs = myTimeMs,
+            topSig = topReading.signature,
+            bottomSig = bottomReading.signature,
         )
         val highlightCue = evaluateHighlightCue(topReading, bottomReading)
 
@@ -101,19 +131,20 @@ class ClockDetector(
         history.addLast(
             HistorySample(
                 timestampMs = nowMs,
-                topTimeMs = topReading?.timeMs,
-                bottomTimeMs = bottomReading?.timeMs,
-                topSig = topReading?.signature,
-                bottomSig = bottomReading?.signature,
+                topTimeMs = oppTimeMs,
+                bottomTimeMs = myTimeMs,
+                topSig = topReading.signature,
+                bottomSig = bottomReading.signature,
             ),
         )
 
         return ClockSnapshot(
-            myTimeMs = bottomReading?.timeMs,
-            opponentTimeMs = topReading?.timeMs,
+            myTimeMs = myTimeMs,
+            opponentTimeMs = oppTimeMs,
             turnState = turnState,
-            myFormatted = bottomReading?.formatted,
-            opponentFormatted = topReading?.formatted,
+            myFormatted = bottomReading.formatted,
+            opponentFormatted = topReading.formatted,
+            confirmedFlagReason = confirmedFlagReason,
         )
     }
 
@@ -415,7 +446,11 @@ class ClockDetector(
         val filtered = boxes.filter { box ->
             val bh = box.y1 - box.y0 + 1
             val bw = box.x1 - box.x0 + 1
-            bw >= 1 && bh >= 2 && (bh >= (medianH * 0.55f).toInt() || isDotBox(box.x0, box.y0, box.x1, box.y1, medianH))
+            bw >= 1 && bh >= 2 && (
+                bh >= (medianH * 0.55f).toInt() ||
+                    isDotBox(box.x0, box.y0, box.x1, box.y1, medianH) ||
+                    (bw <= (bh * 0.55f).toInt() && isColonBox(fg, binW, box.x0, box.y0, box.x1, box.y1))
+                )
         }
         if (filtered.size < 3) return null
 
@@ -429,7 +464,7 @@ class ClockDetector(
                 sb.append('.')
                 continue
             }
-            if (bw <= (bh * 0.46f).toInt() && isColonBox(fg, binW, b.x0, b.y0, b.x1, b.y1)) {
+            if (bw <= (bh * 0.55f).toInt() && isColonBox(fg, binW, b.x0, b.y0, b.x1, b.y1)) {
                 sb.append(':')
                 continue
             }

@@ -7,6 +7,7 @@ import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.ClockTurnState
 import com.chessscreenanalyzer.android.core.model.FlagSecureMode
 import com.chessscreenanalyzer.android.core.model.PromotionProfile
+import com.chessscreenanalyzer.android.core.model.ScrambleTimingProfile
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import com.chessscreenanalyzer.android.core.engine.StockfishUciClient
 import com.chessscreenanalyzer.android.core.vision.FenifyBoardReader
@@ -83,6 +84,7 @@ interface MoveDispatcher {
         orientation: BoardOrientation,
         config: ChessConfig,
         profileOverride: PromotionProfile? = null,
+        timingProfile: ScrambleTimingProfile? = null,
     ): MoveDispatchResult
 
     suspend fun clickPromotionSlot(

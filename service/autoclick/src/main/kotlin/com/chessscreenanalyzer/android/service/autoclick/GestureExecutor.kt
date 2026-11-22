@@ -4,6 +4,7 @@ import android.content.res.Resources
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.GestureStyle
+import com.chessscreenanalyzer.android.core.model.ScrambleTimingProfile
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -60,18 +61,20 @@ class GestureExecutor(
         region: ScreenRect,
         orientation: BoardOrientation,
         config: ChessConfig,
+        timingProfile: ScrambleTimingProfile? = null,
     ): Boolean {
         if (!isSafeToDispatch() || !region.isValid) return false
 
         val cleanConfig = config.sanitized()
-        if (cleanConfig.jitterMs > 0) {
+        val isScramble = timingProfile?.isTimeScramble == true
+        if (!isScramble && cleanConfig.jitterMs > 0) {
             val preDelay = random.nextLong(0L, cleanConfig.jitterMs.toLong() + 1L)
             if (!waitInterruptible(preDelay)) return false
         }
 
         return when (cleanConfig.gestureStyle) {
-            GestureStyle.TAP_TAP -> executeTapTap(fromSq, toSq, region, orientation, cleanConfig)
-            GestureStyle.DRAG -> executeCurvedDrag(fromSq, toSq, region, orientation, cleanConfig)
+            GestureStyle.TAP_TAP -> executeTapTap(fromSq, toSq, region, orientation, cleanConfig, timingProfile)
+            GestureStyle.DRAG -> executeCurvedDrag(fromSq, toSq, region, orientation, cleanConfig, timingProfile)
         }
     }
 
@@ -105,10 +108,11 @@ class GestureExecutor(
         region: ScreenRect,
         orientation: BoardOrientation,
         config: ChessConfig,
+        timingProfile: ScrambleTimingProfile? = null,
     ): Boolean {
         if (!isSafeToDispatch() || !region.isValid) return false
         val (baseX, baseY) = region.squareToScreen(square, orientation)
-        return tapPoint(baseX, baseY, region, config)
+        return tapPoint(baseX, baseY, region, config, timingProfile)
     }
 
     suspend fun tapPoint(
@@ -116,18 +120,24 @@ class GestureExecutor(
         y: Int,
         region: ScreenRect,
         config: ChessConfig,
+        timingProfile: ScrambleTimingProfile? = null,
     ): Boolean {
         if (!isSafeToDispatch() || !region.isValid) return false
         val cleanConfig = config.sanitized()
         val (jx, jy) = applyPixelJitter(x, y, region, cleanConfig.pixelJitter)
         if (!isSafeToDispatch()) return false
+        val durationMs = if (timingProfile?.isTimeScramble == true) {
+            timingProfile.tapDurationMs.coerceAtLeast(1L)
+        } else {
+            TAP_DURATION_MS
+        }
         val stroke = GestureStrokeSpec(
             startX = jx.toFloat(),
             startY = jy.toFloat(),
             endX = jx.toFloat(),
             endY = jy.toFloat(),
             startTimeMs = 0L,
-            durationMs = TAP_DURATION_MS,
+            durationMs = durationMs,
         )
         return dispatcher.dispatch(stroke, null)
     }
@@ -202,6 +212,7 @@ class GestureExecutor(
         region: ScreenRect,
         orientation: BoardOrientation,
         pixelJitter: Int,
+        timingProfile: ScrambleTimingProfile? = null,
     ): GestureStrokeSpec {
         val (fromX, fromY) = computeDragEndpoint(fromSq, region, orientation, pixelJitter)
         val (toX, toY) = computeDragEndpoint(toSq, region, orientation, pixelJitter)
@@ -209,7 +220,14 @@ class GestureExecutor(
         val dx = (toX - fromX).toFloat()
         val dy = (toY - fromY).toFloat()
         val dist = hypot(dx, dy)
-        val duration = random.nextLong(MIN_DRAG_DURATION_MS, MAX_DRAG_DURATION_MS + 1L)
+        val duration = when {
+            timingProfile?.isTimeScramble != true ->
+                random.nextLong(MIN_DRAG_DURATION_MS, MAX_DRAG_DURATION_MS + 1L)
+            timingProfile.allowImmediateOccupancyFallback ->
+                random.nextLong(ULTRA_BULLET_MIN_DRAG_DURATION_MS, ULTRA_BULLET_MAX_DRAG_DURATION_MS + 1L)
+            else ->
+                random.nextLong(SCRAMBLE_MIN_DRAG_DURATION_MS, SCRAMBLE_MAX_DRAG_DURATION_MS + 1L)
+        }
 
         if (dist < 1f) {
             return GestureStrokeSpec(
@@ -263,15 +281,20 @@ class GestureExecutor(
         region: ScreenRect,
         orientation: BoardOrientation,
         config: ChessConfig,
+        timingProfile: ScrambleTimingProfile? = null,
     ): Boolean {
-        if (!tapSquare(fromSq, region, orientation, config)) {
+        if (!tapSquare(fromSq, region, orientation, config, timingProfile)) {
             return false
         }
-        val pauseMs = random.nextLong(MIN_TAP_PAUSE_MS, MAX_TAP_PAUSE_MS + 1L)
+        val pauseMs = if (timingProfile?.isTimeScramble == true) {
+            timingProfile.interTapDelayMs.coerceAtLeast(0L)
+        } else {
+            random.nextLong(MIN_TAP_PAUSE_MS, MAX_TAP_PAUSE_MS + 1L)
+        }
         if (!waitInterruptible(pauseMs)) {
             return false
         }
-        return tapSquare(toSq, region, orientation, config)
+        return tapSquare(toSq, region, orientation, config, timingProfile)
     }
 
     private suspend fun executeCurvedDrag(
@@ -280,6 +303,7 @@ class GestureExecutor(
         region: ScreenRect,
         orientation: BoardOrientation,
         config: ChessConfig,
+        timingProfile: ScrambleTimingProfile? = null,
     ): Boolean {
         if (!isSafeToDispatch()) return false
         val dragStroke = buildCurvedDragStroke(
@@ -288,6 +312,7 @@ class GestureExecutor(
             region = region,
             orientation = orientation,
             pixelJitter = config.pixelJitter,
+            timingProfile = timingProfile,
         )
         return dispatcher.dispatch(dragStroke, null)
     }
@@ -328,6 +353,10 @@ class GestureExecutor(
         const val MAX_TAP_PAUSE_MS: Long = 115L
         const val MIN_DRAG_DURATION_MS: Long = 160L
         const val MAX_DRAG_DURATION_MS: Long = 220L
+        const val SCRAMBLE_MIN_DRAG_DURATION_MS: Long = 110L
+        const val SCRAMBLE_MAX_DRAG_DURATION_MS: Long = 145L
+        const val ULTRA_BULLET_MIN_DRAG_DURATION_MS: Long = 85L
+        const val ULTRA_BULLET_MAX_DRAG_DURATION_MS: Long = 115L
         const val MIN_ARC_BOW_PX: Float = 3f
         const val MAX_ARC_BOW_PX: Float = 8f
         const val BACK_GESTURE_EDGE_DP: Float = 28f

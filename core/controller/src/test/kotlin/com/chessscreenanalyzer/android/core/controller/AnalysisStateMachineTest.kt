@@ -11,11 +11,15 @@ import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.ClockSnapshot
 import com.chessscreenanalyzer.android.core.model.ClockTurnState
 import com.chessscreenanalyzer.android.core.model.FlagSecureMode
+import com.chessscreenanalyzer.android.core.model.GameOverReason
 import com.chessscreenanalyzer.android.core.model.GestureStyle
 import com.chessscreenanalyzer.android.core.model.MachineState
 import com.chessscreenanalyzer.android.core.model.PromotionProfile
+import com.chessscreenanalyzer.android.core.model.ScrambleTimingProfile
 import com.chessscreenanalyzer.android.core.model.ScreenRect
+import com.chessscreenanalyzer.android.core.model.SpeedProfile
 import com.chessscreenanalyzer.android.core.vision.BoardReaderBackend
+import com.chessscreenanalyzer.android.core.vision.ClockDetector
 import com.chessscreenanalyzer.android.core.vision.FenifyBoardReader
 import com.chessscreenanalyzer.android.core.vision.FrameChangeDetector
 import com.chessscreenanalyzer.android.core.vision.NeuralBoardTracker
@@ -92,6 +96,7 @@ class AnalysisStateMachineTest {
         override val flagSecureMode = MutableStateFlow(initialFlagSecure)
         val shownMoves = ArrayList<Triple<String, String, BoardOrientation>>()
         val warnings = ArrayList<String?>()
+        val autoDisarmAlerts = ArrayList<String>()
         val tempHideCalls = ArrayList<Boolean>()
         val visibleCalls = ArrayList<Boolean>()
         val flashedRegions = ArrayList<ScreenRect>()
@@ -115,6 +120,10 @@ class AnalysisStateMachineTest {
 
         override fun setWarning(message: String?, region: ScreenRect?) {
             warnings.add(message)
+        }
+
+        override fun notifyAutoDisarmAlert(reason: String) {
+            autoDisarmAlerts.add(reason)
         }
 
         override fun flashBoardLocked(region: ScreenRect, durationMs: Long) {
@@ -145,6 +154,7 @@ class AnalysisStateMachineTest {
         override val armed = MutableStateFlow(initialArmed)
         override val inferredAppProfile = MutableStateFlow<PromotionProfile?>(null)
         val executedMoves = ArrayList<Triple<String, String, GestureStyle>>()
+        val timingProfiles = ArrayList<ScrambleTimingProfile?>()
         val slotClicks = ArrayList<Pair<String, Char>>()
         var nextExecuteResult = MoveDispatchResult(MoveDispatchStatus.LANDED_OR_CLICKED, didClickMove = true)
         var nextSlotClickResult = true
@@ -161,8 +171,10 @@ class AnalysisStateMachineTest {
             orientation: BoardOrientation,
             config: ChessConfig,
             profileOverride: PromotionProfile?,
+            timingProfile: ScrambleTimingProfile?,
         ): MoveDispatchResult {
             executedMoves.add(Triple(fromSq + toSq + (promotion ?: ""), preBoardFen.orEmpty(), config.gestureStyle))
+            timingProfiles.add(timingProfile)
             return nextExecuteResult
         }
 
@@ -203,6 +215,8 @@ class AnalysisStateMachineTest {
         var startCalls = 0
         var restartCalls = 0
         var cancelCalls = 0
+        var lastRequestedDepth: Int? = null
+        var lastRequestedTimeLimitMs: Long? = null
 
         override suspend fun start() {
             startCalls++
@@ -230,6 +244,8 @@ class AnalysisStateMachineTest {
             skillLevel: Int?,
         ): AnalysisResult? {
             analyseCalls++
+            lastRequestedDepth = depth
+            lastRequestedTimeLimitMs = timeLimitMs
             gate?.await()
             val mv = bestMove ?: return AnalysisResult(fen = fen, lines = emptyList(), elapsedMs = 15L)
             return AnalysisResult(
@@ -1811,6 +1827,336 @@ class AnalysisStateMachineTest {
         assertNull(tracker.detect(buf, 600, 600, 2400, 4, TEST_REGION))
         val resetFen = tracker.detect(buf, 600, 600, 2400, 4, TEST_REGION)!!
         assertEquals(START_FEN, resetFen)
+    }
+
+    @Test
+    fun `clock zero two-frame debounce triggers FLAGGED_SELF cleanly without alert and clears on two startpos frames`() = runTest {
+        val tracker = ScriptedTracker(resolvedOrientation = BoardOrientation.BLACK_BOTTOM).apply {
+            enqueueFen(START_FEN)
+        }
+        val overlay = FakeOverlayController()
+        val dispatcher = FakeMoveDispatcher()
+        val engine = FakeEnginePort(bestMove = "e7e5")
+        val sm = AnalysisStateMachine(
+            frameSource = FakeFrameSource(persistentFallback = solidRgbaFrame()),
+            overlayController = overlay,
+            moveDispatcher = dispatcher,
+            enginePort = engine,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(
+                mode = AppMode.AUTOCLICK,
+                orientation = BoardOrientation.BLACK_BOTTOM,
+                stabilityFrames = 1,
+                delaySeconds = 0f,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+            ioDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> IDLE (white to move)
+        sm.setAutoclickArmed(true)
+        sm.processPendingCommands()
+        assertTrue(sm.telemetry.value.autoclickArmed)
+
+        // 1st zero update does NOT flag yet
+        sm.setClockSnapshotForTest(ClockSnapshot(myTimeMs = 0L, opponentTimeMs = 15_000L))
+        sm.stepOnce()
+        assertEquals(GameOverReason.NONE, sm.telemetry.value.gameOverReason)
+        assertTrue(sm.telemetry.value.autoclickArmed)
+
+        // 2nd consecutive zero update -> FLAGGED_SELF
+        sm.setClockSnapshotForTest(ClockSnapshot(myTimeMs = 0L, opponentTimeMs = 15_000L))
+        sm.stepOnce()
+        assertEquals(GameOverReason.FLAGGED_SELF, sm.telemetry.value.gameOverReason)
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertFalse(sm.telemetry.value.autoclickArmed)
+        assertFalse(dispatcher.armed.value)
+        assertFalse(sm.isAutoplayLocked())
+        assertEquals("Game over: Time expired (00:00)", sm.telemetry.value.statusMessage)
+        assertTrue(overlay.autoDisarmAlerts.isEmpty())
+
+        // While FLAGGED_SELF, opponent moves must NOT enter WAITING_OPPONENT or DETECTED_MOVE
+        tracker.enqueueFen(AFTER_E4_FEN)
+        sm.stepOnce()
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertEquals(GameOverReason.FLAGGED_SELF, sm.telemetry.value.gameOverReason)
+        assertTrue(dispatcher.executedMoves.isEmpty())
+
+        // New game: non-flagged clock + 2 consecutive STARTING_BOARD_FEN frames -> auto-clears cleanly
+        sm.setClockSnapshotForTest(ClockSnapshot(myTimeMs = 180_000L, opponentTimeMs = 180_000L))
+        tracker.enqueueFen(START_FEN, START_FEN)
+        sm.stepOnce() // 1st startpos frame
+        assertEquals(GameOverReason.FLAGGED_SELF, sm.telemetry.value.gameOverReason)
+        assertEquals(MachineState.IDLE, sm.state.value)
+
+        sm.stepOnce() // 2nd startpos frame -> clears game over!
+        assertEquals(GameOverReason.NONE, sm.telemetry.value.gameOverReason)
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertEquals("New game detected", sm.telemetry.value.statusMessage)
+        assertNull(sm.lastAutoclickedFenForTest())
+    }
+
+    @Test
+    fun `live ClockDetector zero frames during VERIFYING trigger Game Over with zero retry clicks and zero alerts`() = runTest {
+        val clockRegion = ScreenRect(0, 280, 720, 720)
+        fun clockFrame(topText: String, bottomText: String): CapturedFrame {
+            val buf = ClockDetector.renderSyntheticClockFrame(
+                imgWidth = 720,
+                imgHeight = 1280,
+                boardRect = clockRegion,
+                topText = topText,
+                bottomText = bottomText,
+            )
+            return CapturedFrame(buf, 720, 1280, 720 * 4, 4, 1_000L)
+        }
+
+        val activeClockFrame = clockFrame(topText = "0:03", bottomText = "0:25")
+        val oppFlagFrame1 = clockFrame(topText = "00:00.0", bottomText = "0:25")
+        val oppFlagFrame2 = clockFrame(topText = "00:00.0", bottomText = "0:25")
+
+        val frameSrc = FakeFrameSource(persistentFallback = activeClockFrame)
+        val tracker = ScriptedTracker().apply {
+            enqueueFen(START_FEN, START_FEN, START_FEN, START_FEN, START_FEN)
+        }
+        val overlay = FakeOverlayController()
+        val dispatcher = FakeMoveDispatcher()
+        val engine = FakeEnginePort(bestMove = "e2e4")
+
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            overlayController = overlay,
+            moveDispatcher = dispatcher,
+            enginePort = engine,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(
+                mode = AppMode.AUTOCLICK,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                stabilityFrames = 1,
+                delaySeconds = 0f,
+                requireArm = false,
+            ),
+            initialRegion = clockRegion,
+            gateIdleOnFrameChange = false,
+            verifyTimeoutMs = 50L,
+            verifyPollIntervalMs = 10L,
+            verifyInitialSettleMs = 0L,
+            maxVerifyRetries = 2,
+            monotonicNowMs = { testScheduler.currentTime },
+            ioDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        sm.stepOnce() // ANALYZING -> CLICKING
+        sm.stepOnce() // CLICKING -> VERIFYING
+        assertEquals(MachineState.VERIFYING, sm.state.value)
+        assertEquals(1, dispatcher.executedMoves.size)
+
+        // Feed 2 opponent 00:00.0 frames during VERIFYING polls
+        frameSrc.pushFrame(oppFlagFrame1)
+        frameSrc.pushFrame(oppFlagFrame2)
+        sm.stepOnce()
+
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertEquals(GameOverReason.FLAGGED_OPPONENT, sm.telemetry.value.gameOverReason)
+        assertEquals("Game over: Opponent flagged (00:00)", sm.telemetry.value.statusMessage)
+        assertFalse(sm.telemetry.value.autoclickArmed)
+        assertFalse(sm.isAutoplayLocked())
+        assertEquals(1, dispatcher.executedMoves.size) // 0 retry clicks!
+        assertTrue(overlay.autoDisarmAlerts.isEmpty()) // 0 alerts!
+    }
+
+    @Test
+    fun `terminal board states and analyzing cancellation enter Game Over without alerts and explicit commands clear it`() = runTest {
+        val stalemateFen = "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"
+        val insufficientFen = "8/8/8/4k3/8/8/8/4K3 w - - 0 1"
+
+        // 1. Checkmate during blocked ANALYZING cancels analysis without overwriting status message
+        val gate = CompletableDeferred<Unit>()
+        val overlay = FakeOverlayController()
+        val dispatcher = FakeMoveDispatcher(initialArmed = true)
+        val engine = FakeEnginePort(bestMove = "e2e4", gate = gate)
+        val tracker = ScriptedTracker().apply { enqueueFen(START_FEN) }
+        val sm = AnalysisStateMachine(
+            frameSource = FakeFrameSource(persistentFallback = solidRgbaFrame()),
+            overlayController = overlay,
+            moveDispatcher = dispatcher,
+            enginePort = engine,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(
+                mode = AppMode.AUTOCLICK,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                stabilityFrames = 1,
+                delaySeconds = 0f,
+                requireArm = false,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+            ioDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING (blocked on gate)
+        assertEquals(MachineState.ANALYZING, sm.state.value)
+
+        // Checkmate observed on tracker during analysis -> cancels cleanly and enters Game Over
+        tracker.forceSyncFen(MATE_FEN)
+        sm.stepOnce()
+        gate.complete(Unit)
+
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertEquals(GameOverReason.CHECKMATE, sm.telemetry.value.gameOverReason)
+        assertEquals("Game over: Checkmate", sm.telemetry.value.statusMessage)
+        assertFalse(sm.telemetry.value.autoclickArmed)
+        assertTrue(engine.cancelCalls >= 1)
+        assertTrue(overlay.autoDisarmAlerts.isEmpty())
+
+        // 2. Resync onto stalemate -> STALEMATE, Resync onto insufficient -> INSUFFICIENT_MATERIAL
+        tracker.enqueueFen(stalemateFen)
+        sm.resync()
+        sm.processPendingCommands()
+        assertEquals(GameOverReason.STALEMATE, sm.telemetry.value.gameOverReason)
+        assertEquals("Game over: Stalemate", sm.telemetry.value.statusMessage)
+
+        tracker.enqueueFen(insufficientFen)
+        sm.resync()
+        sm.processPendingCommands()
+        assertEquals(GameOverReason.INSUFFICIENT_MATERIAL, sm.telemetry.value.gameOverReason)
+        assertEquals("Game over: Insufficient material", sm.telemetry.value.statusMessage)
+
+        // 3. Explicit Resync onto playable position clears gameOverReason
+        tracker.enqueueFen(AFTER_E4_FEN)
+        sm.resync()
+        sm.processPendingCommands()
+        assertEquals(GameOverReason.NONE, sm.telemetry.value.gameOverReason)
+
+        // 4. Arming clears FLAGGED_SELF and resets clock so it stays armed cleanly
+        sm.setClockSnapshotForTest(ClockSnapshot(myTimeMs = 0L, opponentTimeMs = 15_000L, confirmedFlagReason = GameOverReason.FLAGGED_SELF))
+        sm.stepOnce()
+        assertEquals(GameOverReason.FLAGGED_SELF, sm.telemetry.value.gameOverReason)
+        sm.armAutoclick()
+        sm.processPendingCommands()
+        assertEquals(GameOverReason.NONE, sm.telemetry.value.gameOverReason)
+        assertTrue(sm.telemetry.value.autoclickArmed)
+
+        // 5. applyManualRegion, onCaptureStarted, and stopLoop clear gameOverReason
+        sm.setClockSnapshotForTest(ClockSnapshot(myTimeMs = 0L, opponentTimeMs = 15_000L, confirmedFlagReason = GameOverReason.FLAGGED_SELF))
+        sm.stepOnce()
+        assertEquals(GameOverReason.FLAGGED_SELF, sm.telemetry.value.gameOverReason)
+        tracker.enqueueFen(AFTER_E4_FEN)
+        sm.applyManualRegion(TEST_REGION)
+        sm.processPendingCommands()
+        assertEquals(GameOverReason.NONE, sm.telemetry.value.gameOverReason)
+
+        sm.setClockSnapshotForTest(ClockSnapshot(myTimeMs = 0L, opponentTimeMs = 15_000L, confirmedFlagReason = GameOverReason.FLAGGED_SELF))
+        sm.stepOnce()
+        assertEquals(GameOverReason.FLAGGED_SELF, sm.telemetry.value.gameOverReason)
+        sm.onCaptureStarted()
+        sm.processPendingCommands()
+        assertEquals(GameOverReason.NONE, sm.telemetry.value.gameOverReason)
+
+        sm.setClockSnapshotForTest(ClockSnapshot(myTimeMs = 0L, opponentTimeMs = 15_000L, confirmedFlagReason = GameOverReason.FLAGGED_SELF))
+        sm.stepOnce()
+        assertEquals(GameOverReason.FLAGGED_SELF, sm.telemetry.value.gameOverReason)
+        sm.stopLoop()
+        assertEquals(GameOverReason.NONE, sm.telemetry.value.gameOverReason)
+    }
+
+    @Test
+    fun `ultra bullet timing profile wires 1-frame stability, 0ms delay, 40ms engine, timing dispatch, and poll-0 occupancy fallback`() = runTest {
+        val tracker = ScriptedTracker(resolvedOrientation = BoardOrientation.BLACK_BOTTOM).apply {
+            enqueueFen(START_FEN)
+            lastConfidence = 0.91f
+        }
+        val dispatcher = FakeMoveDispatcher()
+        val engine = FakeEnginePort(bestMove = "e7e5")
+        val sm = AnalysisStateMachine(
+            frameSource = FakeFrameSource(persistentFallback = solidRgbaFrame()),
+            moveDispatcher = dispatcher,
+            enginePort = engine,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(
+                mode = AppMode.AUTOCLICK,
+                orientation = BoardOrientation.BLACK_BOTTOM,
+                stabilityFrames = 3,
+                delaySeconds = 2.0f,
+                confidenceThreshold = 0.5f,
+                analysisTimeMs = 800L,
+                analysisDepth = 16,
+                speedProfile = SpeedProfile.AUTO_CLOCK,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+            verifyTimeoutMs = 200L,
+            verifyPollIntervalMs = 20L,
+            verifyInitialSettleMs = 320L,
+            monotonicNowMs = { testScheduler.currentTime },
+            ioDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher,
+        )
+
+        sm.setClockSnapshotForTest(ClockSnapshot(myTimeMs = 8_000L, opponentTimeMs = 15_000L))
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> IDLE (START_FEN is white's turn)
+        sm.setAutoclickArmed(true)
+        sm.processPendingCommands()
+
+        // Only 1 frame of AFTER_E4_FEN passes stability gate despite stabilityFrames=3 (confidence 0.91 >= 0.90)
+        tracker.enqueueFen(AFTER_E4_FEN)
+        sm.stepOnce() // IDLE -> WAITING_OPPONENT
+        assertEquals(MachineState.WAITING_OPPONENT, sm.state.value)
+        sm.stepOnce() // WAITING_OPPONENT -> DETECTED_MOVE
+        assertEquals(MachineState.DETECTED_MOVE, sm.state.value)
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        testScheduler.runCurrent()
+        assertEquals(40L, engine.lastRequestedTimeLimitMs)
+        assertEquals(8, engine.lastRequestedDepth)
+
+        // delaySeconds=2.0f is bypassed (delayTargetMs=0L) -> immediate CLICKING
+        val tBeforeAnalyze = testScheduler.currentTime
+        sm.stepOnce() // ANALYZING -> CLICKING
+        assertEquals(MachineState.CLICKING, sm.state.value)
+        assertEquals(tBeforeAnalyze, testScheduler.currentTime)
+
+        // CLICKING passes ULTRA_BULLET ScrambleTimingProfile to MoveDispatcher
+        sm.stepOnce() // CLICKING -> VERIFYING
+        assertEquals(MachineState.VERIFYING, sm.state.value)
+        val passedTiming = dispatcher.timingProfiles.single()
+        assertNotNull(passedTiming)
+        assertEquals(28L, passedTiming!!.tapDurationMs)
+        assertEquals(22L, passedTiming.interTapDelayMs)
+        assertEquals(100L, passedTiming.verifyInitialSettleMs)
+        assertTrue(passedTiming.allowImmediateOccupancyFallback)
+
+        // VERIFYING uses minOf(320L, 100L) = 100L settle and succeeds at pollIndex=0 on null FEN + occupancy=true!
+        tracker.enqueueFen(null)
+        tracker.enqueueMovePlayed(true)
+        val tBeforeVerify = testScheduler.currentTime
+        sm.stepOnce()
+        assertEquals(MachineState.IDLE, sm.state.value)
+        assertEquals(100L, testScheduler.currentTime - tBeforeVerify)
+        assertEquals(AFTER_E4_FEN, sm.lastAutoclickedFenForTest())
+
+        // SpeedProfile.NORMAL overrides <10s clock back to full 800ms / depth 16 and non-scramble timing
+        sm.updateConfig { it.copy(speedProfile = SpeedProfile.NORMAL) }
+        sm.processPendingCommands()
+        val afterE5 = ChessBoard.fromFen(AFTER_E4_FEN).apply { pushUci("e7e5"); pushUci("g1f3") }.fen()
+        tracker.enqueueFen(afterE5, afterE5, afterE5)
+        sm.stepOnce() // count=1
+        assertEquals(MachineState.IDLE, sm.state.value)
+        sm.stepOnce() // count=2
+        assertEquals(MachineState.IDLE, sm.state.value)
+        sm.stepOnce() // count=3 -> WAITING_OPPONENT
+        assertEquals(MachineState.WAITING_OPPONENT, sm.state.value)
+        engine.bestMove = "b8c6"
+        sm.stepOnce() // WAITING_OPPONENT -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        testScheduler.runCurrent()
+        assertEquals(800L, engine.lastRequestedTimeLimitMs)
+        assertEquals(16, engine.lastRequestedDepth)
     }
 
     private class FakeBoardReaderBackend(

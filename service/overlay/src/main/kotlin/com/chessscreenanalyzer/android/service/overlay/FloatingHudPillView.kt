@@ -16,6 +16,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
+import com.chessscreenanalyzer.android.core.model.GameOverReason
 import com.chessscreenanalyzer.android.core.model.MachineState
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import kotlin.math.abs
@@ -64,6 +65,7 @@ class FloatingHudPillView(
     private var currentOrientation: BoardOrientation = BoardOrientation.AUTO
     private var currentEvalText: String = "0.0"
     private var currentDotColor: Int = COLOR_EMERALD
+    private var currentGameOverReason: GameOverReason = GameOverReason.NONE
     private var disarmAlertActive: Boolean = false
     private var disarmAlertText: String? = null
 
@@ -220,12 +222,14 @@ class FloatingHudPillView(
         armed: Boolean,
         orientation: BoardOrientation,
         boardRegion: ScreenRect?,
+        gameOverReason: GameOverReason = GameOverReason.NONE,
     ) {
         val wasPaused = currentPaused
         currentState = state
         currentEvalText = formatCompactEval(evalText, paused, state)
         currentPaused = paused
         currentArmed = armed
+        currentGameOverReason = gameOverReason
         if (armed || (wasPaused && !paused)) {
             disarmAlertActive = false
             disarmAlertText = null
@@ -297,6 +301,9 @@ class FloatingHudPillView(
     fun getStartPauseButtonTextForTest(): String = startPauseBtn.text.toString()
     fun getArmButtonTextForTest(): String = armBtn.text.toString()
     fun getEvalLabelTextForTest(): String = evalLabel.text.toString()
+    fun getCurrentDotColorForTest(): Int = currentDotColor
+    fun getEvalLabelTextColorForTest(): Int = evalLabel.currentTextColor
+    fun isDisarmAlertActiveForTest(): Boolean = disarmAlertActive
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -358,11 +365,23 @@ class FloatingHudPillView(
 
     private fun refreshVisuals() {
         val isPausedOrAlert = currentPaused || currentState == MachineState.PAUSED || disarmAlertActive
-        val effectivelyArmed = currentArmed && !isPausedOrAlert
-        evalLabel.text = if (disarmAlertActive) (disarmAlertText ?: "⚠ PAUSED") else currentEvalText
-        evalLabel.setTextColor(if (disarmAlertActive) COLOR_AMBER else COLOR_TEXT_PRIMARY)
+        val isGameOver = currentGameOverReason != GameOverReason.NONE && !disarmAlertActive
+        val effectivelyArmed = currentArmed && !isPausedOrAlert && !isGameOver
+        evalLabel.text = when {
+            disarmAlertActive -> disarmAlertText ?: "⚠ PAUSED"
+            isGameOver -> "Game Over"
+            else -> currentEvalText
+        }
+        evalLabel.setTextColor(
+            when {
+                disarmAlertActive -> COLOR_AMBER
+                isGameOver -> COLOR_SLATE_LABEL
+                else -> COLOR_TEXT_PRIMARY
+            },
+        )
         val dotColor = when {
             disarmAlertActive -> COLOR_AMBER
+            isGameOver -> COLOR_TEXT_SECONDARY
             effectivelyArmed -> COLOR_CRIMSON
             currentPaused || currentState == MachineState.PAUSED -> COLOR_MUTED
             currentState == MachineState.CALIBRATE || currentState == MachineState.REGION_SELECT -> COLOR_AMBER
@@ -375,6 +394,7 @@ class FloatingHudPillView(
             dp(1.5f),
             when {
                 disarmAlertActive -> COLOR_AMBER
+                isGameOver -> COLOR_MUTED
                 effectivelyArmed -> COLOR_CRIMSON
                 else -> COLOR_BORDER
             },
@@ -482,6 +502,7 @@ class FloatingHudPillView(
         private val COLOR_BORDER = Color.argb(255, 43, 52, 69)
         private val COLOR_TEXT_PRIMARY = Color.rgb(238, 242, 246)
         private val COLOR_TEXT_SECONDARY = Color.rgb(148, 163, 184)
+        private val COLOR_SLATE_LABEL = Color.rgb(203, 213, 225)
         private val COLOR_EMERALD = Color.rgb(16, 185, 129)
         private val COLOR_SKY = Color.rgb(56, 189, 248)
         private val COLOR_AMBER = Color.rgb(245, 158, 11)

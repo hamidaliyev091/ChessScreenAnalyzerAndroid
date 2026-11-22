@@ -34,6 +34,11 @@ class ModelContractsTest {
         assertEquals(2, GestureStyle.entries.size)
         assertEquals(4, OemFamily.entries.size)
         assertEquals(4, FlagSecureMode.entries.size)
+        assertEquals(6, GameOverReason.entries.size)
+        assertEquals(3, SpeedProfile.entries.size)
+        assertEquals(SpeedProfile.NORMAL, SpeedProfile.fromId("normal"))
+        assertEquals(SpeedProfile.FAST, SpeedProfile.fromId("FAST"))
+        assertEquals(SpeedProfile.AUTO_CLOCK, SpeedProfile.fromId("unknown"))
     }
 
     @Test
@@ -145,6 +150,22 @@ class ModelContractsTest {
         assertEquals(GestureStyle.TAP_TAP, cfg.gestureStyle)
         assertEquals(PromotionProfile.AUTO, cfg.promotionProfile)
         assertFalse(cfg.autoQueen)
+        assertEquals(SpeedProfile.AUTO_CLOCK, cfg.speedProfile)
+
+        val normalTiming = ScrambleTimingProfile(
+            movetimeMs = 800L,
+            maxDepth = 16,
+            verifyInitialSettleMs = 320L,
+            tapDurationMs = 50L,
+            interTapDelayMs = 95L,
+            stabilityFramesRequired = 2,
+            allowImmediateOccupancyFallback = false,
+        )
+        assertFalse(normalTiming.isTimeScramble)
+        val fastTiming = normalTiming.copy(verifyInitialSettleMs = 150L)
+        assertTrue(fastTiming.isTimeScramble)
+        val bulletTiming = normalTiming.copy(verifyInitialSettleMs = 100L, allowImmediateOccupancyFallback = true)
+        assertTrue(bulletTiming.isTimeScramble)
 
         val dirty = ChessConfig(threads = 99, multipv = 0, arrowOpacity = 500, fps = Float.NaN)
         val clean = dirty.sanitized()
@@ -164,6 +185,7 @@ class ModelContractsTest {
             visionBackend = "ONNX",
             visionProvider = "XNNPACK",
             engineRunning = true,
+            gameOverReason = GameOverReason.FLAGGED_SELF,
         )
         val encoded = json.encodeToString(snap)
         val decoded = json.decodeFromString<TelemetrySnapshot>(encoded)

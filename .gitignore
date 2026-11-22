@@ -3,6 +3,11 @@
 build/
 **/build/
 local.properties
+keystore/
+*.jks
+*.keystore
+*.p12
+*.pfx
 .idea/
 *.iml
 *.apk

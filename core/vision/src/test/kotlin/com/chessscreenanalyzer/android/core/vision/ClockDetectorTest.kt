@@ -1,6 +1,7 @@
 package com.chessscreenanalyzer.android.core.vision
 
 import com.chessscreenanalyzer.android.core.model.ClockTurnState
+import com.chessscreenanalyzer.android.core.model.GameOverReason
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -106,5 +107,104 @@ class ClockDetectorTest {
         assertEquals(ClockTurnState.UNKNOWN, oneBandSnap.turnState)
         assertNull(oneBandSnap.myTimeMs)
         assertNull(oneBandSnap.opponentTimeMs)
+    }
+
+    @Test
+    fun parsesAllZeroClockFormatsAndRequiresTwoConsecutiveFramesForFlagWithPreGameSuppression() {
+        val w = 720
+        val h = 1280
+        val boardRect = ScreenRect(0, 280, 720, 720)
+        val detector = ClockDetector()
+
+        // All 5 zero clock formats must parse accurately (including "00:00.0" and "0:00")
+        val zeroFormats = listOf("00:00", "00:00.0", "0:00", "0:00.0", "0.0")
+        for (fmt in zeroFormats) {
+            assertEquals("parseClockTextToMs($fmt)", 0L, ClockDetector.parseClockTextToMs(fmt))
+            detector.reset()
+            val frame = ClockDetector.renderSyntheticClockFrame(
+                imgWidth = w,
+                imgHeight = h,
+                boardRect = boardRect,
+                topText = "01:12",
+                bottomText = fmt,
+            )
+            val snap = detector.detect(frame, w, h, w * 4, 4, boardRect, nowMs = 1_000L)
+            assertEquals("myTimeMs for '$fmt'", 0L, snap.myTimeMs)
+            assertEquals("myFormatted for '$fmt'", fmt, snap.myFormatted)
+            assertEquals(72_000L, snap.opponentTimeMs)
+            // Single zero frame must NOT confirm flag yet
+            assertEquals(GameOverReason.NONE, snap.confirmedFlagReason)
+        }
+
+        // Pre-game 00:00 / 00:00 across multiple frames must never trigger a flag
+        detector.reset()
+        val preGameFrame = ClockDetector.renderSyntheticClockFrame(
+            imgWidth = w,
+            imgHeight = h,
+            boardRect = boardRect,
+            topText = "00:00",
+            bottomText = "00:00",
+        )
+        repeat(4) { idx ->
+            val preSnap = detector.detect(preGameFrame, w, h, w * 4, 4, boardRect, nowMs = 1_000L + idx * 500L)
+            assertEquals(0L, preSnap.myTimeMs)
+            assertEquals(0L, preSnap.opponentTimeMs)
+            assertEquals(GameOverReason.NONE, preSnap.confirmedFlagReason)
+        }
+
+        // 2 consecutive zero frames on self with opponent > 0L -> FLAGGED_SELF
+        detector.reset()
+        val selfZeroFrame = ClockDetector.renderSyntheticClockFrame(
+            imgWidth = w,
+            imgHeight = h,
+            boardRect = boardRect,
+            topText = "0:42",
+            bottomText = "00:00.0",
+        )
+        val self1 = detector.detect(selfZeroFrame, w, h, w * 4, 4, boardRect, nowMs = 5_000L)
+        assertEquals(GameOverReason.NONE, self1.confirmedFlagReason)
+        val self2 = detector.detect(selfZeroFrame, w, h, w * 4, 4, boardRect, nowMs = 5_500L)
+        assertEquals(GameOverReason.FLAGGED_SELF, self2.confirmedFlagReason)
+
+        // Unreadable frame resets consecutive counter; requires 2 fresh zero frames after
+        val blank = ByteBuffer.allocateDirect(w * h * 4)
+        val blankSnap = detector.detect(blank, w, h, w * 4, 4, boardRect, nowMs = 6_000L)
+        assertEquals(GameOverReason.NONE, blankSnap.confirmedFlagReason)
+        val afterBlank1 = detector.detect(selfZeroFrame, w, h, w * 4, 4, boardRect, nowMs = 6_500L)
+        assertEquals(GameOverReason.NONE, afterBlank1.confirmedFlagReason)
+        val afterBlank2 = detector.detect(selfZeroFrame, w, h, w * 4, 4, boardRect, nowMs = 7_000L)
+        assertEquals(GameOverReason.FLAGGED_SELF, afterBlank2.confirmedFlagReason)
+
+        // Reading > 0L resets consecutive counter; reset() clears consecutive counter
+        val nonZeroFrame = ClockDetector.renderSyntheticClockFrame(
+            imgWidth = w,
+            imgHeight = h,
+            boardRect = boardRect,
+            topText = "0:42",
+            bottomText = "0:05",
+        )
+        val recovered = detector.detect(nonZeroFrame, w, h, w * 4, 4, boardRect, nowMs = 7_500L)
+        assertEquals(GameOverReason.NONE, recovered.confirmedFlagReason)
+        val postRecoverZero1 = detector.detect(selfZeroFrame, w, h, w * 4, 4, boardRect, nowMs = 8_000L)
+        assertEquals(GameOverReason.NONE, postRecoverZero1.confirmedFlagReason)
+        detector.reset()
+        val postResetZero1 = detector.detect(selfZeroFrame, w, h, w * 4, 4, boardRect, nowMs = 8_500L)
+        assertEquals(GameOverReason.NONE, postResetZero1.confirmedFlagReason)
+
+        // 2 consecutive zero frames on opponent with self > 0L -> FLAGGED_OPPONENT
+        detector.reset()
+        val oppZeroFrame = ClockDetector.renderSyntheticClockFrame(
+            imgWidth = w,
+            imgHeight = h,
+            boardRect = boardRect,
+            topText = "0:00",
+            bottomText = "0:15.2",
+        )
+        val opp1 = detector.detect(oppZeroFrame, w, h, w * 4, 4, boardRect, nowMs = 9_000L)
+        assertEquals(0L, opp1.opponentTimeMs)
+        assertEquals(15_200L, opp1.myTimeMs)
+        assertEquals(GameOverReason.NONE, opp1.confirmedFlagReason)
+        val opp2 = detector.detect(oppZeroFrame, w, h, w * 4, 4, boardRect, nowMs = 9_500L)
+        assertEquals(GameOverReason.FLAGGED_OPPONENT, opp2.confirmedFlagReason)
     }
 }

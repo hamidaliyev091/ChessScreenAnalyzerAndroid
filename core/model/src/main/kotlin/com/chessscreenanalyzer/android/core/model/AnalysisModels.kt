@@ -108,6 +108,7 @@ data class ClockSnapshot(
     val turnState: ClockTurnState = ClockTurnState.UNKNOWN,
     val myFormatted: String? = null,
     val opponentFormatted: String? = null,
+    val confirmedFlagReason: GameOverReason = GameOverReason.NONE,
 ) {
     fun formatDashboardLabel(): String {
         val timePart = myFormatted ?: opponentFormatted?.let { "opp $it" }
@@ -123,4 +124,18 @@ data class ClockSnapshot(
             else -> "Clock: —"
         }
     }
+}
+
+@Serializable
+data class ScrambleTimingProfile(
+    val movetimeMs: Long,
+    val maxDepth: Int,
+    val verifyInitialSettleMs: Long,
+    val tapDurationMs: Long,
+    val interTapDelayMs: Long,
+    val stabilityFramesRequired: Int,
+    val allowImmediateOccupancyFallback: Boolean,
+) {
+    val isTimeScramble: Boolean
+        get() = verifyInitialSettleMs < 320L || allowImmediateOccupancyFallback
 }

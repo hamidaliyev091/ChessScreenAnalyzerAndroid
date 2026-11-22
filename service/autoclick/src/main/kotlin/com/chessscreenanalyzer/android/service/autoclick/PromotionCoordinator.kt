@@ -12,6 +12,7 @@ import com.chessscreenanalyzer.android.core.controller.ScreenFrameSource
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.PromotionProfile
+import com.chessscreenanalyzer.android.core.model.ScrambleTimingProfile
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import com.chessscreenanalyzer.android.core.vision.FenifyBoardReader
 import com.chessscreenanalyzer.android.core.vision.NeuralBoardRead
@@ -54,6 +55,7 @@ class PromotionCoordinator(
         config: ChessConfig,
         profileOverride: PromotionProfile? = null,
         inferredProfile: PromotionProfile? = null,
+        timingProfile: ScrambleTimingProfile? = null,
     ): MoveDispatchResult {
         if (!gestureExecutor.isSafeToDispatch() || !region.isValid) {
             return MoveDispatchResult(MoveDispatchStatus.ABORTED_OR_DISARMED, didClickMove = false)
@@ -88,6 +90,7 @@ class PromotionCoordinator(
             region = region,
             orientation = moveOrientation,
             config = config,
+            timingProfile = if (promoChar == null) timingProfile else null,
         )
         if (!primaryOk) {
             val status = if (!gestureExecutor.isSafeToDispatch()) {

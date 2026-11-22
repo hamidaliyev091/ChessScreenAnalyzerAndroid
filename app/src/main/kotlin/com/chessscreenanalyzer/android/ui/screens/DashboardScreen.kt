@@ -65,6 +65,7 @@ import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.ClockTurnState
 import com.chessscreenanalyzer.android.core.model.FlagSecureMode
+import com.chessscreenanalyzer.android.core.model.GameOverReason
 import com.chessscreenanalyzer.android.core.model.MachineState
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import com.chessscreenanalyzer.android.core.model.TelemetrySnapshot
@@ -193,7 +194,12 @@ fun TopTelemetryBar(
     onOpenLogs: () -> Unit,
     onSwatchPositioned: (LayoutCoordinates) -> Unit,
 ) {
-    val stateTone = pillToneForState(telemetry.state, telemetry.paused, telemetry.autoclickArmed)
+    val isGameOver = telemetry.gameOverReason != GameOverReason.NONE
+    val stateTone = if (isGameOver) {
+        PillTone.NEUTRAL
+    } else {
+        pillToneForState(telemetry.state, telemetry.paused, telemetry.autoclickArmed)
+    }
     val fpsStr = if (telemetry.fps > 0f) String.format(Locale.US, "%.1f fps", telemetry.fps) else "idle"
     val latStr = if (telemetry.visionLatencyMs > 0f) "${telemetry.visionLatencyMs.toInt()} ms" else "-- ms"
     val backendLabel = telemetry.visionBackend.ifBlank { "ONNX · XNNPACK" }
@@ -215,6 +221,7 @@ fun TopTelemetryBar(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Row(
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -232,9 +239,22 @@ fun TopTelemetryBar(
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp,
                         letterSpacing = 0.8.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                     StatusPillBadge(
-                        text = if (telemetry.paused) "PAUSED" else telemetry.state.name,
+                        text = when {
+                            isGameOver -> "GAME OVER"
+                            telemetry.paused -> "PAUSED"
+                            else -> when (telemetry.state) {
+                                MachineState.SHOWING_OVERLAY -> "OVERLAY"
+                                MachineState.WAITING_OPPONENT -> "WAITING"
+                                MachineState.DETECTED_MOVE -> "MOVED"
+                                MachineState.REGION_SELECT -> "REGION"
+                                else -> telemetry.state.name
+                            }
+                        },
                         tone = stateTone,
                     )
                 }

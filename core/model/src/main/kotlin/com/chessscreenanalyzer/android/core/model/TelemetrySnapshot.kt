@@ -29,4 +29,5 @@ data class TelemetrySnapshot(
     val opponentClockMs: Long? = null,
     val clockTurnState: ClockTurnState = ClockTurnState.UNKNOWN,
     val clockLabel: String = "Clock: —",
+    val gameOverReason: GameOverReason = GameOverReason.NONE,
 )

@@ -41,6 +41,7 @@ import com.chessscreenanalyzer.android.core.model.AppMode
 import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.GestureStyle
 import com.chessscreenanalyzer.android.core.model.PromotionProfile
+import com.chessscreenanalyzer.android.core.model.SpeedProfile
 import com.chessscreenanalyzer.android.ui.state.MainUiState
 import com.chessscreenanalyzer.android.ui.state.SettingsTab
 import com.chessscreenanalyzer.android.ui.theme.MatteObsidianColors
@@ -170,6 +171,24 @@ fun SettingsScreen(
                             checked = cfg.adaptiveClockEnabled,
                             onCheckedChange = { c -> actions.onUpdateConfig { it.copy(adaptiveClockEnabled = c) } },
                         )
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            SegmentedOptionRow(
+                                label = "Speed Profile",
+                                options = listOf(
+                                    SpeedProfile.AUTO_CLOCK to "Auto-Clock",
+                                    SpeedProfile.NORMAL to "Normal",
+                                    SpeedProfile.FAST to "Fast",
+                                ),
+                                selected = cfg.speedProfile,
+                                onSelect = { p -> actions.onUpdateConfig { it.copy(speedProfile = p) } },
+                            )
+                            Text(
+                                text = "Auto-Clock speeds up under <20s and <10s; Normal keeps standard precision timing; Fast uses scramble pacing.",
+                                color = MatteObsidianColors.TextSecondary,
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp,
+                            )
+                        }
                     }
                 }
 
@@ -576,7 +595,7 @@ private fun SwitchSettingRow(
     }
 }
 
-@Preview(showBackground = true, backgroundColor = 0xFF0B0D11, widthDp = 412, heightDp = 900)
+@Preview(showBackground = true, backgroundColor = 0xFF0B0D11, widthDp = 412, heightDp = 1020)
 @Composable
 fun SettingsPreview() {
     MatteObsidianTheme {

@@ -41,6 +41,7 @@ data class ChessConfig(
     val autoQueen: Boolean = false,
     val confirmOpenBoardTap: Boolean = false,
     val adaptiveClockEnabled: Boolean = true,
+    val speedProfile: SpeedProfile = SpeedProfile.AUTO_CLOCK,
 ) {
     fun sanitized(): ChessConfig = copy(
         threads = threads.coerceIn(1, 16),

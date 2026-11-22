@@ -3,6 +3,7 @@ package com.chessscreenanalyzer.android.service.autoclick
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.GestureStyle
+import com.chessscreenanalyzer.android.core.model.ScrambleTimingProfile
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
@@ -198,5 +199,120 @@ class GestureExecutorTest {
         assertTrue(dispatched.last().isCurvedDrag)
         assertTrue(executor.confirmTapFallback("e4", region, BoardOrientation.WHITE_BOTTOM, ChessConfig()))
         assertTrue(dispatched.last().isTap)
+    }
+
+    @Test
+    fun scrambleAndUltraBulletTimingProfilesSkipJitterAndAccelerateTapsAndDrags() = runTest {
+        val dispatched = mutableListOf<Pair<Long, GestureStrokeSpec>>()
+        val executor = GestureExecutor(
+            dispatcher = GestureDispatcher { p1, _ ->
+                dispatched.add(testScheduler.currentTime to p1)
+                true
+            },
+            random = Random(9),
+        )
+        executor.setArmed(true)
+
+        val scramble = ScrambleTimingProfile(
+            movetimeMs = 75L,
+            maxDepth = 10,
+            verifyInitialSettleMs = 150L,
+            tapDurationMs = 35L,
+            interTapDelayMs = 30L,
+            stabilityFramesRequired = 1,
+            allowImmediateOccupancyFallback = false,
+        )
+        val ultra = ScrambleTimingProfile(
+            movetimeMs = 40L,
+            maxDepth = 8,
+            verifyInitialSettleMs = 100L,
+            tapDurationMs = 28L,
+            interTapDelayMs = 22L,
+            stabilityFramesRequired = 1,
+            allowImmediateOccupancyFallback = true,
+        )
+        val normal = ScrambleTimingProfile(
+            movetimeMs = 800L,
+            maxDepth = 16,
+            verifyInitialSettleMs = 320L,
+            tapDurationMs = 50L,
+            interTapDelayMs = 95L,
+            stabilityFramesRequired = 2,
+            allowImmediateOccupancyFallback = false,
+        )
+
+        val tapCfg = ChessConfig(gestureStyle = GestureStyle.TAP_TAP, jitterMs = 500, pixelJitter = 0)
+        val dragCfg = ChessConfig(gestureStyle = GestureStyle.DRAG, jitterMs = 500, pixelJitter = 0)
+
+        // 1. SCRAMBLE Tap-Tap: skips 500ms jitter, 35ms tap, 30ms pause
+        val tStartScramble = testScheduler.currentTime
+        assertTrue(executor.executePrimaryMove("e2", "e4", region, BoardOrientation.WHITE_BOTTOM, tapCfg, scramble))
+        assertEquals(2, dispatched.size)
+        assertEquals(tStartScramble, dispatched[0].first)
+        assertEquals(35L, dispatched[0].second.durationMs)
+        assertEquals(35L, dispatched[1].second.durationMs)
+        assertEquals(30L, dispatched[1].first - dispatched[0].first)
+
+        // 2. SCRAMBLE Drag: skips jitter, 110..145ms duration
+        dispatched.clear()
+        val tStartScrambleDrag = testScheduler.currentTime
+        assertTrue(executor.executePrimaryMove("e2", "e4", region, BoardOrientation.WHITE_BOTTOM, dragCfg, scramble))
+        assertEquals(tStartScrambleDrag, dispatched.single().first)
+        assertTrue(
+            "Scramble drag ${dispatched.single().second.durationMs} must be 110..145ms",
+            dispatched.single().second.durationMs in 110L..145L,
+        )
+
+        // 3. ULTRA_BULLET Tap-Tap: skips 500ms jitter, 28ms tap, 22ms pause
+        dispatched.clear()
+        val tStartUltra = testScheduler.currentTime
+        assertTrue(executor.executePrimaryMove("d2", "d4", region, BoardOrientation.WHITE_BOTTOM, tapCfg, ultra))
+        assertEquals(2, dispatched.size)
+        assertEquals(tStartUltra, dispatched[0].first)
+        assertEquals(28L, dispatched[0].second.durationMs)
+        assertEquals(28L, dispatched[1].second.durationMs)
+        assertEquals(22L, dispatched[1].first - dispatched[0].first)
+
+        // 4. ULTRA_BULLET Drag: skips jitter, 85..115ms duration
+        dispatched.clear()
+        val tStartUltraDrag = testScheduler.currentTime
+        assertTrue(executor.executePrimaryMove("d2", "d4", region, BoardOrientation.WHITE_BOTTOM, dragCfg, ultra))
+        assertEquals(tStartUltraDrag, dispatched.single().first)
+        assertTrue(
+            "Ultra drag ${dispatched.single().second.durationMs} must be 85..115ms",
+            dispatched.single().second.durationMs in 85L..115L,
+        )
+
+        // 5. NORMAL explicit profile preserves 50ms tap + 75..115ms pause + 160..220ms drag + jitterMs
+        dispatched.clear()
+        val tStartNormal = testScheduler.currentTime
+        assertTrue(
+            executor.executePrimaryMove(
+                "g1",
+                "f3",
+                region,
+                BoardOrientation.WHITE_BOTTOM,
+                tapCfg.copy(jitterMs = 100),
+                normal,
+            ),
+        )
+        assertEquals(2, dispatched.size)
+        assertTrue((dispatched[0].first - tStartNormal) in 0L..100L)
+        assertEquals(50L, dispatched[0].second.durationMs)
+        assertEquals(50L, dispatched[1].second.durationMs)
+        assertTrue((dispatched[1].first - dispatched[0].first) in 75L..115L)
+
+        dispatched.clear()
+        assertTrue(
+            executor.executePrimaryMove(
+                "g1",
+                "f3",
+                region,
+                BoardOrientation.WHITE_BOTTOM,
+                dragCfg.copy(jitterMs = 0),
+                normal,
+            ),
+        )
+        assertTrue(dispatched.single().second.durationMs in 160L..220L)
     }
 }
