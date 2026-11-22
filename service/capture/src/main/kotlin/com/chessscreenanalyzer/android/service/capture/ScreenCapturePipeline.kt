@@ -276,7 +276,12 @@ class ScreenCapturePipeline(
                 if (_captureActive.value && cachedSlot == null) {
                     val cur = frameReader
                     if (cur != null) {
-                        runCatching { acquireAndCacheLocked(cur) }
+                        runCatching { acquireAndCacheLocked(cur) }.onFailure { err ->
+                            val count = errorCountCounter.incrementAndGet()
+                            if (count <= 5L || count % 50L == 0L) {
+                                runCatching { android.util.Log.w("ChessScreenAnalyzer", "ImageReader listener acquire failed (#$count): ${err.message}", err) }
+                            }
+                        }
                     }
                 }
             }
@@ -378,7 +383,12 @@ class ScreenCapturePipeline(
                 if (_captureActive.value && cachedSlot == null) {
                     val cur = frameReader
                     if (cur != null) {
-                        runCatching { acquireAndCacheLocked(cur) }
+                        runCatching { acquireAndCacheLocked(cur) }.onFailure { err ->
+                            val count = errorCountCounter.incrementAndGet()
+                            if (count <= 5L || count % 50L == 0L) {
+                                runCatching { android.util.Log.w("ChessScreenAnalyzer", "ImageReader listener acquire failed (#$count): ${err.message}", err) }
+                            }
+                        }
                     }
                 }
             }
@@ -477,8 +487,11 @@ class ScreenCapturePipeline(
             val reader = frameReader ?: return@synchronized null
             val fresh = try {
                 acquireAndCacheLocked(reader)
-            } catch (_: Throwable) {
-                errorCountCounter.incrementAndGet()
+            } catch (t: Throwable) {
+                val count = errorCountCounter.incrementAndGet()
+                if (count <= 5L || count % 50L == 0L) {
+                    runCatching { android.util.Log.w("ChessScreenAnalyzer", "acquireAndCacheLocked failed (#$count): ${t.message}", t) }
+                }
                 null
             }
             if (fresh != null) {
@@ -506,8 +519,11 @@ class ScreenCapturePipeline(
             val reader = frameReader ?: return null
             val fresh = try {
                 acquireAndCacheLocked(reader)
-            } catch (_: Throwable) {
-                errorCountCounter.incrementAndGet()
+            } catch (t: Throwable) {
+                val count = errorCountCounter.incrementAndGet()
+                if (count <= 5L || count % 50L == 0L) {
+                    runCatching { android.util.Log.w("ChessScreenAnalyzer", "acquireAndCacheLocked failed (#$count): ${t.message}", t) }
+                }
                 null
             }
             if (fresh != null) {
@@ -545,8 +561,11 @@ class ScreenCapturePipeline(
                 val reader = frameReader ?: return null
                 val fresh = try {
                     acquireAndCacheLocked(reader)
-                } catch (_: Throwable) {
-                    errorCountCounter.incrementAndGet()
+                } catch (t: Throwable) {
+                    val count = errorCountCounter.incrementAndGet()
+                    if (count <= 5L || count % 50L == 0L) {
+                        runCatching { android.util.Log.w("ChessScreenAnalyzer", "acquireAndCacheLocked failed (#$count): ${t.message}", t) }
+                    }
                     null
                 }
                 if (fresh != null) {

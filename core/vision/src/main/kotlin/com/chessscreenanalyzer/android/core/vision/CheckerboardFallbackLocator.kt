@@ -492,6 +492,8 @@ object CheckerboardFallbackLocator {
                         orientation = BoardOrientation.AUTO,
                         sourceIsBgr = sourceIsBgr,
                     )
+                }.onFailure { err ->
+                    runCatching { android.util.Log.e("ChessScreenAnalyzer", "CheckerboardFallbackLocator readBoard failed: ${err.message}", err) }
                 }.getOrNull() ?: continue
                 val validPl = FenValidator.validatePlacement(read.pieceChars).isValid
                 val nonEmptyPieces = read.pieceChars.count { it != null }

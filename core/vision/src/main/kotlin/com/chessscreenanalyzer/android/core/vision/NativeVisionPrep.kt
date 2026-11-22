@@ -9,12 +9,20 @@ import java.nio.FloatBuffer
  * Falls back gracefully when running on host JVM unit tests where Android `.so` cannot load.
  */
 object NativeVisionPrep {
+    @Volatile
+    var loadError: String? = null
+        private set
+
     val isNativeLoaded: Boolean = try {
         System.loadLibrary("vision_prep")
         true
-    } catch (_: UnsatisfiedLinkError) {
+    } catch (e: UnsatisfiedLinkError) {
+        loadError = e.message ?: "UnsatisfiedLinkError"
+        runCatching { android.util.Log.e("ChessScreenAnalyzer", "Failed loading libvision_prep.so: $loadError", e) }
         false
-    } catch (_: SecurityException) {
+    } catch (e: SecurityException) {
+        loadError = e.message ?: "SecurityException"
+        runCatching { android.util.Log.e("ChessScreenAnalyzer", "SecurityException loading libvision_prep.so: $loadError", e) }
         false
     }
 

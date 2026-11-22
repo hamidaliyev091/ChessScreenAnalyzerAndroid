@@ -25,8 +25,15 @@
 }
 
 # Kotlinx Serialization
--keepattributes *Annotation*,InnerClasses,Signature
+-keepattributes *Annotation*,InnerClasses,Signature,EnclosingMethod
 -keep class kotlinx.serialization.json.** { *; }
+-keep @kotlinx.serialization.Serializable class ** { *; }
+-keep,includedescriptorclasses class **$$serializer { *; }
+-keepclassmembers class * {
+    @kotlinx.serialization.SerialName <fields>;
+}
+-keep enum com.chessscreenanalyzer.android.core.model.** { *; }
+-keep class com.chessscreenanalyzer.android.core.model.** { *; }
 -keep,includedescriptorclasses class com.chessscreenanalyzer.android.core.model.**$$serializer { *; }
 -keepclassmembers class com.chessscreenanalyzer.android.core.model.** {
     *** Companion;
@@ -34,10 +41,9 @@
 -keepclasseswithmembers class com.chessscreenanalyzer.android.core.model.**$Companion {
     kotlinx.serialization.KSerializer serializer(...);
 }
--keepclassmembers enum com.chessscreenanalyzer.android.core.model.** {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
+-keep class com.chessscreenanalyzer.android.core.vision.ModelsManifest* { *; }
+-keep class com.chessscreenanalyzer.android.core.vision.ModelEntryManifest* { *; }
+-keep class com.chessscreenanalyzer.android.core.vision.CheckerboardFallbackLocator* { *; }
 -keep,includedescriptorclasses class com.chessscreenanalyzer.android.core.vision.**$$serializer { *; }
 -keepclassmembers class com.chessscreenanalyzer.android.core.vision.** {
     *** Companion;

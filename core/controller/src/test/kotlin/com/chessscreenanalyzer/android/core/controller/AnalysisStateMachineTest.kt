@@ -1154,7 +1154,7 @@ class AnalysisStateMachineTest {
         val tracker = ScriptedTracker().apply {
             repeat(12) { enqueueFen(null) }
         }
-        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame())
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame(fillByte = 120.toByte()))
         val sm = AnalysisStateMachine(
             frameSource = frameSrc,
             trackerPort = tracker,
@@ -2157,6 +2157,57 @@ class AnalysisStateMachineTest {
         testScheduler.runCurrent()
         assertEquals(800L, engine.lastRequestedTimeLimitMs)
         assertEquals(16, engine.lastRequestedDepth)
+    }
+
+    @Test
+    fun `autoDetectBoard surfaces secure-blocked warning when captured frame is solid black`() = runTest {
+        val overlay = FakeOverlayController()
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame(width = 640, height = 640, fillByte = 0))
+        val locator = YoloBoardLocator(
+            backend = object : YoloLocatorBackend {
+                override val providerName: String = "CPU"
+                override fun isAvailable(): Boolean = true
+                override fun run(inputTensor: FloatBuffer): YoloRawOutput = YoloRawOutput(FloatArray(5), 1, 5)
+                override fun close() = Unit
+            },
+        )
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            overlayController = overlay,
+            yoloLocator = locator,
+            initialConfig = ChessConfig(mode = AppMode.OVERLAY),
+        )
+
+        sm.autoDetectBoard()
+        sm.processPendingCommands()
+
+        assertEquals(AnalysisStateMachine.CAPTURE_BLOCKED_STATUS, sm.telemetry.value.statusMessage)
+        assertEquals(AnalysisStateMachine.CAPTURE_BLOCKED_STATUS, overlay.warnings.lastOrNull())
+        assertTrue(sm.logs.value.any { it.contains("BLANK_OR_SECURE_FRAME") || it.contains("blank/black") })
+    }
+
+    @Test
+    fun `calibrate surfaces secure-blocked warning on blank frames but not on lit frames`() = runTest {
+        val overlay = FakeOverlayController()
+        val tracker = ScriptedTracker()
+        val frameSrc = FakeFrameSource()
+        frameSrc.pushFrame(solidRgbaFrame(fillByte = 0))
+        frameSrc.pushFrame(solidRgbaFrame(fillByte = 120.toByte()))
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            overlayController = overlay,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(mode = AppMode.OVERLAY),
+            initialRegion = TEST_REGION,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE on blank frame -> blank/secure warning
+        assertEquals(AnalysisStateMachine.CAPTURE_BLOCKED_STATUS, sm.telemetry.value.statusMessage)
+        assertEquals(AnalysisStateMachine.CAPTURE_BLOCKED_STATUS, overlay.warnings.lastOrNull())
+
+        sm.stepOnce() // CALIBRATE on lit frame without board -> normal calibrate failure message
+        assertFalse(sm.telemetry.value.statusMessage == AnalysisStateMachine.CAPTURE_BLOCKED_STATUS)
     }
 
     private class FakeBoardReaderBackend(

@@ -26,6 +26,8 @@ import com.chessscreenanalyzer.android.core.vision.FenifyBoardReader
 import com.chessscreenanalyzer.android.core.vision.FrameChangeDecision
 import com.chessscreenanalyzer.android.core.vision.FrameChangeDetector
 import com.chessscreenanalyzer.android.core.vision.NeuralBoardTracker
+import com.chessscreenanalyzer.android.core.vision.FrameLuminanceStats
+import com.chessscreenanalyzer.android.core.vision.VisionPreprocessor
 import com.chessscreenanalyzer.android.core.vision.YoloBoardLocator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -1099,6 +1101,8 @@ class AnalysisStateMachine(
                     reader = boardReader,
                     sourceIsBgr = f.isBgr,
                 )
+            }.onFailure { err ->
+                appendLog("WARN", "refineManualRegion failed: ${err.message}")
             }.getOrDefault(rect)
         }
     }
@@ -1167,8 +1171,8 @@ class AnalysisStateMachine(
             return
         }
 
-        val detected = frame.use { f ->
-            runCatching {
+        val (detected, frameStats) = frame.use { f ->
+            val res = runCatching {
                 locator.locateBoard(
                     rgba = f.buffer,
                     imgWidth = f.width,
@@ -1183,6 +1187,19 @@ class AnalysisStateMachine(
             }.onFailure { exc ->
                 appendLog("ERROR", "Auto-detect locateBoard error: ${exc.message}")
             }.getOrNull()
+            val stats = if (res == null || !res.rect.isValid) {
+                locator.lastFrameStats ?: VisionPreprocessor.sampleFrameLuminanceStats(
+                    rgba = f.buffer,
+                    imgWidth = f.width,
+                    imgHeight = f.height,
+                    rowStride = f.rowStride,
+                    pixelStride = f.pixelStride,
+                    sourceIsBgr = f.isBgr,
+                )
+            } else {
+                null
+            }
+            res to stats
         }
 
         if (locator.lastDiagnosticMessage.isNotBlank()) {
@@ -1190,10 +1207,22 @@ class AnalysisStateMachine(
         }
 
         if (detected == null || !detected.rect.isValid) {
-            appendLog("WARN", "Auto-detect could not locate a chessboard on screen")
-            reportStatus("No chessboard detected — try Select Region")
+            if (frameStats?.isBlankOrSecureBlocked == true) {
+                appendLog(
+                    "WARN",
+                    "Captured frame is blank/black (meanLuma=${"%.1f".format(java.util.Locale.US, frameStats.meanLuma)}, maxLuma=${frameStats.maxLuma}) — $CAPTURE_BLOCKED_STATUS",
+                )
+                reportStatus(CAPTURE_BLOCKED_STATUS)
+                overlayController?.setWarning(CAPTURE_BLOCKED_STATUS, _boardRegion.value)
+            } else {
+                appendLog("WARN", "Auto-detect could not locate a chessboard on screen")
+                reportStatus("No chessboard detected — try Select Region")
+            }
             emitTelemetry(force = true)
             return
+        }
+        if (statusMessage == CAPTURE_BLOCKED_STATUS) {
+            overlayController?.setWarning(null, detected.rect)
         }
 
         val physRect = detected.rect
@@ -1298,11 +1327,11 @@ class AnalysisStateMachine(
     private suspend fun attemptImmediateCalibrationOnLiveFrame(region: ScreenRect): Boolean {
         val tracker = effectiveTracker ?: return false
         val frame = captureCleanFrame(allowTempHide = overlayVisible) ?: return false
-        val fen = frame.use { f ->
+        val (fen, cropStats) = frame.use { f ->
             recordFpsTick()
             updateClockFromFrame(f, region)
             val detected = tracker.detect(f, region)
-            if (detected != null) {
+            val stats = if (detected != null) {
                 frameChangeDetector.evaluate(
                     rgba = f.buffer,
                     imgWidth = f.width,
@@ -1312,15 +1341,37 @@ class AnalysisStateMachine(
                     boardRect = region,
                     sourceIsBgr = f.isBgr,
                 )
+                null
+            } else {
+                VisionPreprocessor.sampleFrameLuminanceStats(
+                    rgba = f.buffer,
+                    imgWidth = f.width,
+                    imgHeight = f.height,
+                    rowStride = f.rowStride,
+                    pixelStride = f.pixelStride,
+                    cropRect = region,
+                    sourceIsBgr = f.isBgr,
+                )
             }
-            detected
+            detected to stats
         }
         if (fen == null) {
+            if (cropStats?.isBlankOrSecureBlocked == true) {
+                appendLog(
+                    "WARN",
+                    "Immediate calibration frame is blank/black (meanLuma=${"%.1f".format(java.util.Locale.US, cropStats.meanLuma)}, maxLuma=${cropStats.maxLuma}) — $CAPTURE_BLOCKED_STATUS",
+                )
+                reportStatus(CAPTURE_BLOCKED_STATUS)
+                overlayController?.setWarning(CAPTURE_BLOCKED_STATUS, region)
+            }
             if (currentClockFlagReason() != GameOverReason.NONE) {
                 enterGameOver(currentClockFlagReason(), lastStableFen)
                 return true
             }
             return false
+        }
+        if (statusMessage == CAPTURE_BLOCKED_STATUS) {
+            overlayController?.setWarning(null, region)
         }
 
         appendLog("INFO", "Immediate calibration detected: $fen")
@@ -1374,11 +1425,11 @@ class AnalysisStateMachine(
             return
         }
 
-        val fen = frame.use { f ->
+        val (fen, cropStats) = frame.use { f ->
             recordFpsTick()
             updateClockFromFrame(f, region)
             val detected = tracker?.detect(f, region)
-            if (detected != null) {
+            val stats = if (detected != null) {
                 frameChangeDetector.evaluate(
                     rgba = f.buffer,
                     imgWidth = f.width,
@@ -1388,11 +1439,25 @@ class AnalysisStateMachine(
                     boardRect = region,
                     sourceIsBgr = f.isBgr,
                 )
+                null
+            } else {
+                VisionPreprocessor.sampleFrameLuminanceStats(
+                    rgba = f.buffer,
+                    imgWidth = f.width,
+                    imgHeight = f.height,
+                    rowStride = f.rowStride,
+                    pixelStride = f.pixelStride,
+                    cropRect = region,
+                    sourceIsBgr = f.isBgr,
+                )
             }
-            detected
+            detected to stats
         }
 
         if (fen != null) {
+            if (statusMessage == CAPTURE_BLOCKED_STATUS) {
+                overlayController?.setWarning(null, region)
+            }
             appendLog("INFO", "Calibration detected: $fen")
             lastStableFen = fen
             lastBaseFen = fen
@@ -1417,7 +1482,20 @@ class AnalysisStateMachine(
             }
         } else if (currentClockFlagReason() != GameOverReason.NONE) {
             enterGameOver(currentClockFlagReason(), lastStableFen)
+        } else if (cropStats?.isBlankOrSecureBlocked == true) {
+            appendLog(
+                "WARN",
+                "Calibration frame is blank/black (meanLuma=${"%.1f".format(java.util.Locale.US, cropStats.meanLuma)}, maxLuma=${cropStats.maxLuma}) — $CAPTURE_BLOCKED_STATUS",
+            )
+            overlayController?.setWarning(CAPTURE_BLOCKED_STATUS, region)
+            reportStatus(CAPTURE_BLOCKED_STATUS)
+            detectionFailures++
+            sleepInterruptible(1000L)
         } else {
+            if (statusMessage == CAPTURE_BLOCKED_STATUS) {
+                overlayController?.setWarning(null, region)
+                reportStatus("Searching for chessboard in selected region...")
+            }
             handleCalibrateFailure()
         }
     }
@@ -3048,8 +3126,19 @@ class AnalysisStateMachine(
         )
     }
 
+    fun recordDiagnostic(level: String, message: String) {
+        appendLog(level, message)
+    }
+
     private fun appendLog(level: String, message: String) {
-        runCatching { android.util.Log.i("ChessScreenAnalyzer", "[$level] $message") }
+        runCatching {
+            when (level.uppercase(java.util.Locale.US)) {
+                "ERROR" -> android.util.Log.e("ChessScreenAnalyzer", "[$level] $message")
+                "WARN" -> android.util.Log.w("ChessScreenAnalyzer", "[$level] $message")
+                "DEBUG" -> android.util.Log.d("ChessScreenAnalyzer", "[$level] $message")
+                else -> android.util.Log.i("ChessScreenAnalyzer", "[$level] $message")
+            }
+        }
         val now = Date()
         val snapshot = synchronized(logLock) {
             val line = "${timeFmt.format(now)} [$level] $message"
@@ -3077,6 +3166,8 @@ class AnalysisStateMachine(
         const val FIRST_FRAME_WAIT_MS = 600L
         const val TELEMETRY_THROTTLE_MS = 250L
         const val DEFAULT_OWN_PACKAGE = "com.chessscreenanalyzer.android"
+        const val CAPTURE_BLOCKED_STATUS =
+            "Screen capture is blank/black — target app or ColorOS blocked capture (FLAG_SECURE)"
         const val NOVELTY_SPRITE_HINT =
             "Board found, but custom piece artwork has low confidence — switch to standard 2D pieces (Neo/Classic) for reliable tracking"
 

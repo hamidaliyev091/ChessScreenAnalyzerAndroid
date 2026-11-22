@@ -9,6 +9,16 @@ import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.round
 
+data class FrameLuminanceStats(
+    val sampleCount: Int,
+    val meanLuma: Float,
+    val maxLuma: Int,
+    val nonBlackRatio: Float,
+) {
+    val isBlankOrSecureBlocked: Boolean
+        get() = sampleCount > 0 && meanLuma < 2.0f && maxLuma <= 4 && nonBlackRatio < 0.01f
+}
+
 data class YoloPrepResult(
     val tensor: FloatBuffer,
     val scale: Double,
@@ -641,6 +651,63 @@ object VisionPreprocessor {
             out.put(hw + i, (g / 127.5f) - 1.0f)
             out.put(2 * hw + i, (r / 127.5f) - 1.0f)
         }
+    }
+
+    fun sampleFrameLuminanceStats(
+        rgba: ByteBuffer,
+        imgWidth: Int,
+        imgHeight: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        cropRect: ScreenRect? = null,
+        sourceIsBgr: Boolean = false,
+        gridSteps: Int = 12,
+    ): FrameLuminanceStats {
+        if (imgWidth <= 0 || imgHeight <= 0 || rowStride <= 0 || pixelStride < 3) {
+            return FrameLuminanceStats(sampleCount = 0, meanLuma = 0f, maxLuma = 0, nonBlackRatio = 0f)
+        }
+        val left = (cropRect?.left ?: 0).coerceIn(0, imgWidth - 1)
+        val top = (cropRect?.top ?: 0).coerceIn(0, imgHeight - 1)
+        val right = (cropRect?.right ?: imgWidth).coerceIn(left + 1, imgWidth)
+        val bottom = (cropRect?.bottom ?: imgHeight).coerceIn(top + 1, imgHeight)
+        val w = right - left
+        val h = bottom - top
+        val steps = gridSteps.coerceIn(4, 24)
+        val buf = rgba.duplicate()
+        val cap = buf.capacity()
+        var sumLuma = 0L
+        var maxLuma = 0
+        var nonBlack = 0
+        var count = 0
+        for (gy in 0 until steps) {
+            val y = top + ((gy + 0.5f) * h / steps).toInt().coerceIn(0, h - 1)
+            val rowBase = y * rowStride
+            for (gx in 0 until steps) {
+                val x = left + ((gx + 0.5f) * w / steps).toInt().coerceIn(0, w - 1)
+                val idx = rowBase + x * pixelStride
+                if (idx < 0 || idx + 2 >= cap) continue
+                val c0 = buf.get(idx).toInt() and 0xFF
+                val c1 = buf.get(idx + 1).toInt() and 0xFF
+                val c2 = buf.get(idx + 2).toInt() and 0xFF
+                val r = if (sourceIsBgr) c2 else c0
+                val g = c1
+                val b = if (sourceIsBgr) c0 else c2
+                val luma = ((299 * r + 587 * g + 114 * b) / 1000).coerceIn(0, 255)
+                sumLuma += luma
+                if (luma > maxLuma) maxLuma = luma
+                if (luma > 4) nonBlack++
+                count++
+            }
+        }
+        if (count == 0) {
+            return FrameLuminanceStats(sampleCount = 0, meanLuma = 0f, maxLuma = 0, nonBlackRatio = 0f)
+        }
+        return FrameLuminanceStats(
+            sampleCount = count,
+            meanLuma = sumLuma.toFloat() / count.toFloat(),
+            maxLuma = maxLuma,
+            nonBlackRatio = nonBlack.toFloat() / count.toFloat(),
+        )
     }
 
     private fun isInRects(x: Int, y: Int, rects: List<ScreenRect>): Boolean {

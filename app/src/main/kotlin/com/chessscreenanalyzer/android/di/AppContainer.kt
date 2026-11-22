@@ -21,6 +21,7 @@ import com.chessscreenanalyzer.android.core.model.ScreenRect
 import com.chessscreenanalyzer.android.core.vision.FenifyBoardReader
 import com.chessscreenanalyzer.android.core.vision.ModelManager
 import com.chessscreenanalyzer.android.core.vision.ModelPreparationResult
+import com.chessscreenanalyzer.android.core.vision.NativeVisionPrep
 import com.chessscreenanalyzer.android.core.vision.YoloBoardLocator
 import com.chessscreenanalyzer.android.platform.OverlayControllerBridge
 import com.chessscreenanalyzer.android.service.autoclick.AccessibilityBridge
@@ -170,6 +171,26 @@ class AppContainer(context: Context) {
     suspend fun prepareModels(): ModelPreparationResult {
         val result = modelManager.ensureModelsReady()
         _modelPrepState.value = result
+        when (result) {
+            is ModelPreparationResult.Ready -> {
+                stateMachine.recordDiagnostic(
+                    "INFO",
+                    "Models ready (format=${result.format}, nativePrep=${NativeVisionPrep.isNativeLoaded}, reader=${result.readerFile.length()}B, yolo=${result.yoloFile.length()}B)",
+                )
+                if (!NativeVisionPrep.isNativeLoaded) {
+                    stateMachine.recordDiagnostic(
+                        "WARN",
+                        "NativeVisionPrep unavailable (${NativeVisionPrep.loadError ?: "unknown"}); using Kotlin fallback",
+                    )
+                }
+            }
+            is ModelPreparationResult.MissingModels -> {
+                stateMachine.recordDiagnostic("WARN", "Models missing: ${result.missingFiles.joinToString()}")
+            }
+            is ModelPreparationResult.VerificationFailed -> {
+                stateMachine.recordDiagnostic("ERROR", "Model preparation failed: ${result.reason}")
+            }
+        }
         return result
     }
 
@@ -311,13 +332,14 @@ class AppContainer(context: Context) {
         // Give Activity swatch a brief frame to settle before sampling ImageReader
         delay(150L)
 
-        overlayCoordinator.runFlagSecureProbe(activitySwatchRect = activitySwatchBounds) { cx, cy ->
+        val mode = overlayCoordinator.runFlagSecureProbe(activitySwatchRect = activitySwatchBounds) { cx, cy ->
             val frame = capturePipeline.acquireNextNonNullFrame(800L)
                 ?: capturePipeline.acquireLatestFrame()
             frame?.use { f ->
                 sampleRgbPixel(f, cx, cy)
             }
         }
+        stateMachine.recordDiagnostic("INFO", "FLAG_SECURE probe finished: mode=$mode")
     }
 
     private suspend fun runSingleAppHudProbeIfNeeded() {

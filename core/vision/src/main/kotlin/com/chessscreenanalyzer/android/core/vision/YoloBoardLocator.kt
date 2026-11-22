@@ -118,6 +118,15 @@ class YoloBoardLocator(
     var lastDiagnosticMessage: String = ""
         private set
 
+    var lastMaxRawConfidence: Float = 0f
+        private set
+
+    var lastReaderError: String? = null
+        private set
+
+    var lastFrameStats: FrameLuminanceStats? = null
+        private set
+
     fun isAvailable(): Boolean = backend.isAvailable()
 
     fun locateBoardCandidates(
@@ -183,6 +192,9 @@ class YoloBoardLocator(
         sourceIsBgr: Boolean = false,
         passiveMode: Boolean = false,
     ): YoloDetectionResult? {
+        lastMaxRawConfidence = 0f
+        lastReaderError = null
+        lastFrameStats = null
         val candidates = locateBoardCandidates(
             rgba = rgba,
             imgWidth = imgWidth,
@@ -272,6 +284,9 @@ class YoloBoardLocator(
                         orientation = BoardOrientation.AUTO,
                         sourceIsBgr = sourceIsBgr,
                     )
+                }.onFailure { err ->
+                    lastReaderError = err.message ?: err::class.java.simpleName
+                    runCatching { android.util.Log.e("ChessScreenAnalyzer", "YoloBoardLocator readBoard failed: ${err.message}", err) }
                 }.getOrNull()
                 if (read == null) {
                     if (yoloConf >= 0.25f || gridScore >= 0.45f) {
@@ -336,7 +351,8 @@ class YoloBoardLocator(
         if (chosen != null) {
             val score = min(1.0f, bestRank)
             val confStr = if (bestMeanConf >= 0f) "%.2f".format(bestMeanConf) else "n/a"
-            lastDiagnosticMessage = "Detect: source=YOLO rect=(${chosen.left},${chosen.top},${chosen.width},${chosen.height}) yoloCands=${candidates.size} score=${"%.2f".format(score)} grid=${"%.2f".format(bestGridScore)} meanConf=$confStr pieces=$bestPieceCount valid=$bestValidPlacement provider=${backend.providerName}"
+            val readerErrSuffix = lastReaderError?.let { " readerErr=$it" }.orEmpty()
+            lastDiagnosticMessage = "Detect: source=YOLO rect=(${chosen.left},${chosen.top},${chosen.width},${chosen.height}) yoloCands=${candidates.size} score=${"%.2f".format(score)} grid=${"%.2f".format(bestGridScore)} meanConf=$confStr pieces=$bestPieceCount valid=$bestValidPlacement provider=${backend.providerName}$readerErrSuffix"
             return YoloDetectionResult(
                 rect = chosen,
                 score = score,
@@ -365,7 +381,27 @@ class YoloBoardLocator(
             return fallback
         }
 
-        lastDiagnosticMessage = "Detect: source=NONE yoloCands=${candidates.size} (no valid 8x8 board found, passive=$passiveMode)"
+        val frameStats = VisionPreprocessor.sampleFrameLuminanceStats(
+            rgba = rgba,
+            imgWidth = imgWidth,
+            imgHeight = imgHeight,
+            rowStride = rowStride,
+            pixelStride = pixelStride,
+            sourceIsBgr = sourceIsBgr,
+        )
+        lastFrameStats = frameStats
+        val extraInfo = buildString {
+            append(" maxYoloConf=").append("%.3f".format(java.util.Locale.US, lastMaxRawConfidence))
+            append(" meanLuma=").append("%.1f".format(java.util.Locale.US, frameStats.meanLuma))
+            append(" maxLuma=").append(frameStats.maxLuma)
+            if (frameStats.isBlankOrSecureBlocked) {
+                append(" BLANK_OR_SECURE_FRAME (FLAG_SECURE / ColorOS Screen-Share Protection)")
+            }
+            lastReaderError?.let { err ->
+                append(" readerErr=").append(err)
+            }
+        }
+        lastDiagnosticMessage = "Detect: source=NONE yoloCands=${candidates.size} (no valid 8x8 board found, passive=$passiveMode$extraInfo)"
         return null
     }
 
@@ -475,8 +511,12 @@ class YoloBoardLocator(
 
         val hitIndices = ArrayList<Int>()
         var maxCoord = 0.0f
+        var maxRawConf = 0.0f
         for (i in 0 until numPreds) {
             val conf = attrAt(i, 4)
+            if (conf > maxRawConf) {
+                maxRawConf = conf
+            }
             if (conf >= confThresh) {
                 hitIndices.add(i)
                 for (k in 0..3) {
@@ -485,6 +525,7 @@ class YoloBoardLocator(
                 }
             }
         }
+        lastMaxRawConfidence = maxRawConf
         if (hitIndices.isEmpty()) return emptyList()
 
         val normalized = maxCoord <= 2.0f

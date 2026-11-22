@@ -25,7 +25,8 @@ object OrtSessionFactory {
         val env = OrtEnvironment.getEnvironment()
         val available = try {
             OrtEnvironment.getAvailableProviders()
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            runCatching { android.util.Log.w("ChessScreenAnalyzer", "OrtEnvironment.getAvailableProviders failed: ${t.message}", t) }
             emptySet()
         }
 
@@ -43,7 +44,8 @@ object OrtSessionFactory {
                 val session = env.createSession(modelPath, xnnOpts)
                 xnnOpts.close()
                 return CreatedOrtSession(session = session, providerName = "XNNPACK")
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                runCatching { android.util.Log.w("ChessScreenAnalyzer", "XNNPACK session creation failed for $modelPath, falling back to CPU: ${t.message}", t) }
                 try {
                     xnnOpts?.close()
                 } catch (_: Throwable) {

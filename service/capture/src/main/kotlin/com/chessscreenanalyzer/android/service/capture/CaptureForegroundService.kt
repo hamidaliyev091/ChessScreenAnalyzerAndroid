@@ -141,6 +141,8 @@ class CaptureForegroundService : Service() {
                 val mgr = getSystemService(MediaProjectionManager::class.java)
                 val projection = runCatching {
                     mgr?.getMediaProjection(resultCode, data)
+                }.onFailure { err ->
+                    runCatching { android.util.Log.e("ChessScreenAnalyzer", "getMediaProjection failed (resultCode=$resultCode): ${err.message}", err) }
                 }.getOrNull()
 
                 if (projection == null) {

@@ -50,6 +50,10 @@ class ModelManager(
     var activeYoloProvider: String = ""
         private set
 
+    @Volatile
+    var lastError: String? = null
+        private set
+
     fun getModelsDir(): File = modelsDir
 
     fun getReaderModelFile(): File = File(modelsDir, BOARD_READER_FILE)
@@ -61,9 +65,17 @@ class ModelManager(
     fun loadManifest(): ModelsManifest? {
         val assetManifest = runCatching {
             context.assets.open("$ASSETS_MODELS_DIR/$MANIFEST_FILE").bufferedReader().use { it.readText() }
+        }.onFailure { err ->
+            if (err !is FileNotFoundException) {
+                lastError = "loadManifest asset read failed: ${err.message}"
+                runCatching { android.util.Log.w("ChessScreenAnalyzer", lastError!!, err) }
+            }
         }.getOrNull()
         val raw = assetManifest ?: getManifestFile().takeIf { it.isFile }?.readText() ?: return null
-        return runCatching { json.decodeFromString<ModelsManifest>(raw) }.getOrNull()
+        return runCatching { json.decodeFromString<ModelsManifest>(raw) }.onFailure { err ->
+            lastError = "loadManifest JSON decode failed: ${err.message}"
+            runCatching { android.util.Log.e("ChessScreenAnalyzer", lastError!!, err) }
+        }.getOrNull()
     }
 
     fun areModelsPresent(): Boolean =
@@ -87,6 +99,10 @@ class ModelManager(
                 runCatching {
                     val assetText = context.assets.open("$ASSETS_MODELS_DIR/$MANIFEST_FILE").bufferedReader().use { it.readText() }
                     getManifestFile().writeText(assetText)
+                }.onFailure { err ->
+                    if (err !is FileNotFoundException) {
+                        runCatching { android.util.Log.w("ChessScreenAnalyzer", "Failed persisting manifest cache: ${err.message}", err) }
+                    }
                 }
             }
 
@@ -117,15 +133,21 @@ class ModelManager(
                     streamVerifyToTarget(input, target, expectedSha)
                 }
                 if (streamRes.isFailure) {
-                    return@withContext ModelPreparationResult.VerificationFailed(
-                        streamRes.exceptionOrNull()?.message ?: "Failed extracting $fileName",
-                    )
+                    val err = streamRes.exceptionOrNull()
+                    val msg = err?.message ?: "Failed extracting $fileName"
+                    lastError = msg
+                    runCatching { android.util.Log.e("ChessScreenAnalyzer", "Model extraction failed ($fileName): $msg", err) }
+                    return@withContext ModelPreparationResult.VerificationFailed(msg)
                 }
             }
 
             if (missing.isNotEmpty()) {
+                lastError = "Missing models: ${missing.joinToString()}"
+                runCatching { android.util.Log.w("ChessScreenAnalyzer", lastError!!) }
                 return@withContext ModelPreparationResult.MissingModels(missing)
             }
+
+            lastError = null
 
             ModelPreparationResult.Ready(
                 format = manifest?.selectedFormat ?: "FP32",
@@ -155,7 +177,13 @@ class ModelManager(
         readerSession?.let { return it }
         val file = getReaderModelFile()
         require(hasNonEmptyFile(file)) { "board_reader.onnx missing at ${file.absolutePath}" }
-        val created = OrtSessionFactory.createSession(file.absolutePath, threads)
+        val created = try {
+            OrtSessionFactory.createSession(file.absolutePath, threads)
+        } catch (t: Throwable) {
+            lastError = "Failed loading board_reader.onnx: ${t.message}"
+            runCatching { android.util.Log.e("ChessScreenAnalyzer", lastError!!, t) }
+            throw t
+        }
         readerSession = created.session
         activeReaderProvider = created.providerName
         created.session
@@ -167,7 +195,13 @@ class ModelManager(
         yoloSession?.let { return it }
         val file = getYoloModelFile()
         require(hasNonEmptyFile(file)) { "chess_yolo.onnx missing at ${file.absolutePath}" }
-        val created = OrtSessionFactory.createSession(file.absolutePath, threads)
+        val created = try {
+            OrtSessionFactory.createSession(file.absolutePath, threads)
+        } catch (t: Throwable) {
+            lastError = "Failed loading chess_yolo.onnx: ${t.message}"
+            runCatching { android.util.Log.e("ChessScreenAnalyzer", lastError!!, t) }
+            throw t
+        }
         yoloSession = created.session
         activeYoloProvider = created.providerName
         created.session
