@@ -7,6 +7,8 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.os.Debug
+import android.util.Log
 import androidx.compose.ui.graphics.asAndroidPath
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.test.core.app.ApplicationProvider
@@ -19,6 +21,7 @@ import com.chessscreenanalyzer.android.core.model.ScreenRect
 import com.chessscreenanalyzer.android.core.vision.FenifyBoardReader
 import com.chessscreenanalyzer.android.core.vision.ModelManager
 import com.chessscreenanalyzer.android.core.vision.ModelPreparationResult
+import com.chessscreenanalyzer.android.core.vision.NativeVisionPrep
 import com.chessscreenanalyzer.android.core.vision.YoloBoardLocator
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -27,6 +30,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.min
@@ -42,8 +46,26 @@ import kotlin.math.min
 @RunWith(AndroidJUnit4::class)
 class HardwarePipelineTest {
 
+    companion object {
+        private const val TAG = "HardwarePipelineTest"
+    }
+
+    private fun readProcMemorySummary(): String {
+        val statusText = runCatching { File("/proc/self/status").readText() }.getOrDefault("")
+        var vmHwm = "?"
+        var vmRss = "?"
+        for (line in statusText.lineSequence()) {
+            when {
+                line.startsWith("VmHWM:") -> vmHwm = line.removePrefix("VmHWM:").trim()
+                line.startsWith("VmRSS:") -> vmRss = line.removePrefix("VmRSS:").trim()
+            }
+        }
+        val memInfo = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
+        return "VmHWM=$vmHwm VmRSS=$vmRss totalPssKb=${memInfo.totalPss}"
+    }
+
     @Test
-    fun realHardwareVisionAndStockfishPipeline() = runBlocking {
+    fun realHardwareVisionAndStockfishPipeline(): Unit = runBlocking {
         val context: Context = ApplicationProvider.getApplicationContext()
 
         // 1) Stockfish 19 native binary via libsf_reap_wrapper.so
@@ -69,16 +91,34 @@ class HardwarePipelineTest {
             val wdl = startRes.lines.first().wdl
             assertNotNull("Expected WDL permilles from UCI_ShowWDL", wdl)
             assertEquals(1000, wdl!!.total)
+            val firstLine = startRes.lines.first()
+            Log.i(
+                TAG,
+                "STOCKFISH_START engine=${stockfish.engineName} best=$bestStart depth=${firstLine.depth} " +
+                    "nps=${firstLine.nps} nodes=${firstLine.nodes} elapsedMs=${startRes.elapsedMs} " +
+                    "lines=${startRes.lines.size} wdl=${wdl.win}/${wdl.draw}/${wdl.loss}",
+            )
 
-            val promoFen = "4k3/8/8/8/8/8/6p1/4K3 b - - 0 1"
+            val promoFen = "8/8/8/8/8/7P/5kpK/8 b - - 0 1"
             val promoRes = stockfish.analysePosition(promoFen, depth = 10, timeLimitMs = 1200L, multipv = 1)
             assertNotNull(promoRes)
             assertEquals("g2g1q", promoRes!!.bestMove)
+            val promoLine = promoRes.lines.firstOrNull()
+            Log.i(
+                TAG,
+                "STOCKFISH_PROMO best=${promoRes.bestMove} depth=${promoLine?.depth} " +
+                    "nps=${promoLine?.nps} elapsedMs=${promoRes.elapsedMs}",
+            )
         } finally {
             stockfish.stop()
         }
 
-        // 2) ONNX Vision pipeline (full flavor bundles models; slim skips gracefully if unimported)
+        // 2) Verify native NEON preprocessing library load
+        assertTrue("Expected libvision_prep.so loaded on arm64 hardware", NativeVisionPrep.isNativeLoaded)
+        assertEquals("Expected nativePing() == 1", 1, NativeVisionPrep.nativePing())
+        Log.i(TAG, "NEON_JNI loaded=${NativeVisionPrep.isNativeLoaded} ping=${NativeVisionPrep.nativePing()}")
+
+        // 3) ONNX Vision pipeline (full flavor bundles models; slim skips gracefully if unimported)
         val modelManager = ModelManager(context)
         val prep = modelManager.ensureModelsReady()
         assumeTrue(
@@ -106,6 +146,7 @@ class HardwarePipelineTest {
             )
             val whiteBuf = bitmapToRgbaDirectBuffer(whiteScene)
 
+            val yoloStartNs = System.nanoTime()
             val yoloResult = yolo.locateBoard(
                 rgba = whiteBuf,
                 imgWidth = sceneWidth,
@@ -114,12 +155,24 @@ class HardwarePipelineTest {
                 pixelStride = 4,
                 reader = reader,
             )
+            val yoloMs = (System.nanoTime() - yoloStartNs) / 1_000_000f
             assertNotNull("YOLO must detect synthetic board in scene", yoloResult)
             val detected = yoloResult!!.rect
             val iou = computeIoU(boardRect, detected)
             assertTrue("Expected YOLO IoU >= 0.85, got $iou ($detected)", iou >= 0.85f)
+            val yoloProvider = modelManager.activeYoloProvider
+            Log.i(
+                TAG,
+                "YOLO_DETECT provider=$yoloProvider elapsedMs=$yoloMs rect=$detected iou=$iou " +
+                    "memBeforeClose=${readProcMemorySummary()}",
+            )
             modelManager.closeYolo()
             assertTrue("Expected YOLO provider cleared after closeYolo()", modelManager.activeYoloProvider.isEmpty())
+            Log.i(
+                TAG,
+                "YOLO_CLOSED activeYoloProvider='${modelManager.activeYoloProvider}' " +
+                    "memAfterClose=${readProcMemorySummary()}",
+            )
 
             // Warm reader passes on white_bottom, black_bottom, and g2g1q promotion
             val whiteRead = reader.readBoard(
@@ -134,6 +187,11 @@ class HardwarePipelineTest {
             assertNotNull(whiteRead)
             assertEquals(64, countMatchingSquares(startPlacement, whiteRead!!.pieceChars))
             assertTrue("Warm reader latency unreasonable: ${whiteRead.latencyMs}ms", whiteRead.latencyMs > 0f)
+            Log.i(
+                TAG,
+                "READER_WHITE provider=${whiteRead.provider} latencyMs=${whiteRead.latencyMs} " +
+                    "meanConf=${whiteRead.meanConfidence} acc=64/64",
+            )
 
             val blackScene = renderSceneBitmap(
                 sceneWidth = sceneWidth,
@@ -154,6 +212,11 @@ class HardwarePipelineTest {
             )
             assertNotNull(blackRead)
             assertEquals(64, countMatchingSquares(startPlacement, blackRead!!.pieceChars))
+            Log.i(
+                TAG,
+                "READER_BLACK provider=${blackRead.provider} latencyMs=${blackRead.latencyMs} " +
+                    "meanConf=${blackRead.meanConfidence} acc=64/64",
+            )
 
             val promoScene = renderSceneBitmap(
                 sceneWidth = sceneWidth,
@@ -174,6 +237,12 @@ class HardwarePipelineTest {
             )
             assertNotNull(promoRead)
             assertEquals(64, countMatchingSquares(promoPlacement, promoRead!!.pieceChars))
+            Log.i(
+                TAG,
+                "READER_PROMO provider=${promoRead.provider} latencyMs=${promoRead.latencyMs} " +
+                    "meanConf=${promoRead.meanConfidence} acc=64/64",
+            )
+            Log.i(TAG, "PIPELINE_PEAK_MEM ${readProcMemorySummary()}")
         } finally {
             modelManager.closeAll()
         }
