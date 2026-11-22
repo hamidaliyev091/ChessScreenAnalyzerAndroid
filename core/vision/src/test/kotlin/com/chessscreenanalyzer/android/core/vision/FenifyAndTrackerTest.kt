@@ -235,4 +235,96 @@ class FenifyAndTrackerTest {
         assertFalse(tracker.isMovePlayed(rgba, 400, 400, 400 * 4, 4, crop, "e4", "e5"))
         assertTrue(tracker.selfCheck(rgba, 400, 400, 400 * 4, 4, crop).first)
     }
+
+    @Test
+    fun chessComNeoUnhighlightedD4AndHighlightedC3BlackQueenColorCorrectionAndLegalDisambiguation() {
+        // Position before 36... Qxc3: White King g1, White Rook f1, White Queen c3 (to be captured)
+        // Black King g8, Black Queen d4 (charcoal Neo black queen that fenify misreads as 'Q').
+        val baseFen = "6k1/8/8/8/3q4/2Q5/8/5RK1 b - - 0 36"
+        val afterQxc3Fen = "6k1/8/8/8/8/2q5/8/5RK1 w - - 0 37"
+        // Mock fenify outputs 'Q' instead of 'q' on d4 (unhighlighted) and then on c3 (highlighted)
+        val misreadD4Fen = "6k1/8/8/8/3Q4/2Q5/8/5RK1 b - - 0 36"
+        val misreadC3Fen = "6k1/8/8/8/8/2Q5/8/5RK1 w - - 0 37"
+
+        val imgSize = 400
+        val cell = imgSize / 8
+        fun renderNeoBoard(pieces: List<Char?>, highlightedSquares: Set<Int>): ByteBuffer {
+            val buf = ByteBuffer.allocateDirect(imgSize * imgSize * 4)
+            for (r in 0 until 8) {
+                for (c in 0 until 8) {
+                    val idx = r * 8 + c
+                    val isLight = (r + c) % 2 == 0
+                    val bg = if (idx in highlightedSquares) {
+                        Triple(186, 202, 68) // Chess.com yellow-green highlight
+                    } else if (isLight) {
+                        Triple(238, 238, 210)
+                    } else {
+                        Triple(118, 150, 86)
+                    }
+                    val piece = pieces[idx]
+                    val x0 = c * cell
+                    val y0 = r * cell
+                    for (py in y0 until y0 + cell) {
+                        val v = (py - y0).toFloat() / cell.toFloat()
+                        for (px in x0 until x0 + cell) {
+                            val u = (px - x0).toFloat() / cell.toFloat()
+                            val inBody = piece != null && u in 0.28f..0.72f && v in 0.25f..0.75f
+                            val isCrownTip = piece != null && (piece == 'Q' || piece == 'q') &&
+                                u in 0.36f..0.64f && v in 0.26f..0.32f
+                            val rgb = when {
+                                isCrownTip && piece!!.isLowerCase() -> Triple(220, 220, 220) // bright rim highlight on Neo black queen
+                                inBody && piece!!.isUpperCase() -> Triple(242, 240, 235)
+                                inBody && piece!!.isLowerCase() -> Triple(68, 66, 64)
+                                else -> bg
+                            }
+                            val off = (py * imgSize + px) * 4
+                            buf.put(off, rgb.first.toByte())
+                            buf.put(off + 1, rgb.second.toByte())
+                            buf.put(off + 2, rgb.third.toByte())
+                            buf.put(off + 3, 255.toByte())
+                        }
+                    }
+                }
+            }
+            buf.rewind()
+            return buf
+        }
+
+        val frame1 = renderNeoBoard(FenValidator.parseFenPlacement(baseFen)!!, emptySet())
+        val frame2 = renderNeoBoard(FenValidator.parseFenPlacement(afterQxc3Fen)!!, setOf(42 /* c3 */))
+        val crop = ScreenRect(0, 0, imgSize, imgSize)
+
+        val reader1 = FenifyBoardReader(FakeBoardReaderBackend(listOf(misreadC3Fen)))
+        val tracker = NeuralBoardTracker(
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            preferredTurn = "w",
+            reader = reader1,
+        )
+        // Seed initial state cleanly at move 36 (Black to move)
+        assertTrue(tracker.forceSyncFen(baseFen))
+        // Next frame: 36... Qxc3 where mock backend misreads c3 as White Queen 'Q'
+        val fenAfterCapture = tracker.detect(frame2, imgSize, imgSize, imgSize * 4, 4, crop)
+        assertNotNull(fenAfterCapture)
+        assertEquals("6k1/8/8/8/8/2q5/8/5RK1", fenAfterCapture!!.substringBefore(' '))
+        assertEquals("w", fenAfterCapture.split(' ')[1])
+        assertEquals("37", fenAfterCapture.split(' ')[5])
+
+        // Also verify unhighlighted d4 Neo Black Queen is corrected directly by PieceColorVerifier
+        val read1 = FenifyBoardReader(FakeBoardReaderBackend(listOf(misreadD4Fen)))
+            .readBoard(frame1, imgSize, imgSize, imgSize * 4, 4, crop, BoardOrientation.WHITE_BOTTOM)!!
+        assertEquals('q', read1.pieceChars[4 * 8 + 3])
+
+        // And verify legal-move disambiguation rescues even when pixel contrast is flat (e.g. blank buffer)
+        val blankFrame = ByteBuffer.allocateDirect(imgSize * imgSize * 4)
+        val trackerLegalOnly = NeuralBoardTracker(
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            preferredTurn = "w",
+            reader = FenifyBoardReader(FakeBoardReaderBackend(listOf(misreadC3Fen))),
+        )
+        assertTrue(trackerLegalOnly.forceSyncFen(baseFen))
+        val rescued = trackerLegalOnly.detect(blankFrame, imgSize, imgSize, imgSize * 4, 4, crop)
+        assertNotNull(rescued)
+        assertEquals("6k1/8/8/8/8/2q5/8/5RK1", rescued!!.substringBefore(' '))
+        assertEquals("37", rescued.split(' ')[5])
+    }
 }

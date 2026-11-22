@@ -193,6 +193,7 @@ interface BoardTrackerPort {
     fun setExpectedPromotion(piece: Char?)
     fun setClockTurnHint(state: ClockTurnState) {}
     fun resetCalibration()
+    fun forceSyncFen(fen: String): Boolean = false
     fun currentBoard(): ChessBoard?
     fun inferOrientation(frame: CapturedFrame, region: ScreenRect): BoardOrientation?
     fun detect(frame: CapturedFrame, region: ScreenRect): String?
@@ -245,6 +246,8 @@ class NeuralBoardTrackerPort(
     override fun resetCalibration() {
         tracker.resetCalibration()
     }
+
+    override fun forceSyncFen(fen: String): Boolean = tracker.forceSyncFen(fen)
 
     override fun currentBoard(): ChessBoard? = tracker.currentBoard()
 

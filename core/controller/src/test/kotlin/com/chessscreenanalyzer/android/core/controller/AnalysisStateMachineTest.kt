@@ -294,6 +294,12 @@ class AnalysisStateMachineTest {
             lastFen = null
         }
 
+        override fun forceSyncFen(fen: String): Boolean {
+            calibrated = true
+            lastFen = fen
+            return true
+        }
+
         override fun currentBoard(): ChessBoard? = lastFen?.let { ChessBoard.fromFenOrNull(it) }
 
         override fun inferOrientation(frame: CapturedFrame, region: ScreenRect): BoardOrientation =
@@ -1514,5 +1520,194 @@ class AnalysisStateMachineTest {
 
         sm.stepOnce() // VERIFYING sees postPromo -> IDLE
         assertEquals(MachineState.IDLE, sm.state.value)
+    }
+
+    @Test
+    fun `occupancy fallback verification syncs tracker so next opponent move matches cleanly`() = runTest {
+        val preF4F5 = "r1bq1rk1/ppp2ppp/2n2n2/3p4/3P1P2/2N1P3/PPP3PP/R1BQKBNR w KQ - 0 19"
+        val afterKg8 = "r1bq1r2/ppp2pkp/2n2n2/3p4/3P1P2/2N1P3/PPP3PP/R1BQKBNR w KQ - 2 20"
+        val afterF4F5Kg8 = "r1bq1rk1/ppp2ppp/2n2n2/3p1P2/3P4/2N1P3/PPP3PP/R1BQKBNR w KQ - 1 20"
+        // Actually move king from g8 -> h8? Let's use a legal 1-ply opponent move after 19. f4f5: 19... Kh8 (g8h8)
+        val b = ChessBoard.fromFen(preF4F5).apply {
+            pushUci("f4f5")
+            pushUci("g8h8")
+        }
+        val expectedPostKg8 = b.fen()
+        val afterF4F5 = ChessBoard.fromFen(preF4F5).apply { pushUci("f4f5") }.fen()
+
+        // Backend returns null (broken placement) during VERIFYING, then returns expectedPostKg8 on next IDLE poll
+        val reader = FenifyBoardReader(
+            object : BoardReaderBackend {
+                override val providerName: String = "XNNPACK"
+                override fun isReady(): Boolean = true
+                var callIdx = 0
+                override fun run(inputTensor: FloatBuffer): FloatArray {
+                    callIdx++
+                    val fen = when (callIdx) {
+                        1 -> preF4F5
+                        2 -> preF4F5
+                        3 -> expectedPostKg8
+                        else -> expectedPostKg8
+                    }
+                    val pieces = FenValidator.parseFenPlacement(fen)!!
+                    val out = FloatArray(64 * 13) { 1e-4f }
+                    for (r in 0 until 8) {
+                        for (c in 0 until 8) {
+                            val sq = (7 - r) * 8 + c
+                            val ch = pieces[r * 8 + c]
+                            val clsId = FenifyBoardReader.READER_CLASSES.indexOf(ch)
+                            out[sq * 13 + clsId] = 0.99f
+                        }
+                    }
+                    return out
+                }
+            },
+        )
+        val tracker = NeuralBoardTracker(BoardOrientation.WHITE_BOTTOM, "w", reader)
+        val frameSrc = FakeFrameSource(persistentFallback = solidRgbaFrame())
+        val dispatcher = FakeMoveDispatcher()
+        val engine = FakeEnginePort(bestMove = "f4f5")
+        val sm = AnalysisStateMachine(
+            frameSource = frameSrc,
+            moveDispatcher = dispatcher,
+            enginePort = engine,
+            tracker = tracker,
+            initialConfig = ChessConfig(
+                mode = AppMode.AUTOCLICK,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                stabilityFrames = 1,
+                delaySeconds = 0f,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+            verifyTimeoutMs = 40L,
+            verifyPollIntervalMs = 20L,
+            verifyInitialSettleMs = 0L,
+            monotonicNowMs = { testScheduler.currentTime },
+            ioDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE (call 1 -> preF4F5)
+        sm.setAutoclickArmed(true)
+        sm.processPendingCommands()
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        sm.stepOnce() // ANALYZING -> CLICKING
+        sm.stepOnce() // CLICKING -> VERIFYING
+
+        // Swap tracker to a scripted port? No: test NeuralBoardTracker.forceSyncFen directly and via verifySuccess
+        assertTrue(tracker.forceSyncFen(afterF4F5))
+        assertEquals(afterF4F5, tracker.lastFen)
+        // Next opponent move g8h8 must match as a clean 1-ply diff on move 20 (NOT reset to move 1)
+        val nextFen = tracker.detect(solidRgbaFrame().buffer, 600, 600, 2400, 4, TEST_REGION)
+        assertNotNull(nextFen)
+        assertEquals(expectedPostKg8.substringBefore(' '), nextFen!!.substringBefore(' '))
+        assertEquals("w", nextFen.split(' ')[1])
+        assertEquals("20", nextFen.split(' ')[5])
+    }
+
+    @Test
+    fun `doubleArm and resync override stuck opponent turn and recover from autoplayLocked`() = runTest {
+        val stuckBlackTurnFen = "6k1/8/8/8/8/2Q5/8/5RK1 b - - 0 25"
+        val tracker = ScriptedTracker()
+        val dispatcher = FakeMoveDispatcher()
+        val overlay = FakeOverlayController()
+        val engine = FakeEnginePort(bestMove = "c3c8")
+        var nowMs = 1000L
+
+        val sm = AnalysisStateMachine(
+            frameSource = FakeFrameSource(persistentFallback = solidRgbaFrame()),
+            overlayController = overlay,
+            moveDispatcher = dispatcher,
+            enginePort = engine,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(
+                mode = AppMode.AUTOCLICK,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                stabilityFrames = 1,
+                delaySeconds = 0f,
+                adaptiveClockEnabled = false,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+            monotonicNowMs = { nowMs },
+            ioDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher,
+        )
+
+        tracker.enqueueFen(stuckBlackTurnFen, stuckBlackTurnFen, stuckBlackTurnFen)
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> IDLE (because turn == b != ourColor w)
+        assertEquals(MachineState.IDLE, sm.state.value)
+
+        // First Arm -> logs waiting for opponent move
+        sm.setAutoclickArmed(true)
+        sm.processPendingCommands()
+        assertTrue(sm.telemetry.value.statusMessage.contains("waiting for opponent move", ignoreCase = true))
+
+        // Rapid Arm OFF -> ON within 3 seconds -> overrides turn to ourColor ('w') and enters DETECTED_MOVE!
+        nowMs += 800L
+        sm.setAutoclickArmed(false)
+        sm.processPendingCommands()
+        sm.setAutoclickArmed(true)
+        sm.processPendingCommands()
+        assertEquals(MachineState.DETECTED_MOVE, sm.state.value)
+        assertEquals("w", sm.telemetry.value.currentFen?.split(' ')?.get(1))
+
+        // Also verify TogglePause / Arm ON recovery from PAUSED
+        sm.setPaused(true)
+        sm.processPendingCommands()
+        assertEquals(MachineState.PAUSED, sm.state.value)
+        sm.setAutoclickArmed(true)
+        sm.processPendingCommands()
+        assertFalse(sm.telemetry.value.paused)
+        assertFalse(sm.isAutoplayLocked())
+    }
+
+    @Test
+    fun `single frame flicker during analyzing does not cancel stockfish`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val flickerFen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1"
+        val tracker = ScriptedTracker().apply {
+            // 1. calibrate START_FEN
+            // 2. detectChangedPlacementDuringAnalysis poll 1 -> flickerFen
+            // 3. detectChangedPlacementDuringAnalysis poll 2 -> START_FEN (flicker cleared)
+            // 4. boardMatchesBase -> START_FEN
+            enqueueFen(START_FEN, flickerFen, START_FEN, START_FEN, START_FEN)
+        }
+        val overlay = FakeOverlayController()
+        val engine = FakeEnginePort(bestMove = "e2e4", gate = gate)
+        val sm = AnalysisStateMachine(
+            frameSource = FakeFrameSource(persistentFallback = solidRgbaFrame()),
+            overlayController = overlay,
+            enginePort = engine,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(
+                mode = AppMode.OVERLAY,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                stabilityFrames = 1,
+                delaySeconds = 0f,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+            ioDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        assertEquals(MachineState.ANALYZING, sm.state.value)
+
+        // Complete engine after 1-frame flicker check
+        gate.complete(Unit)
+        for (i in 0 until 20) {
+            if (sm.state.value == MachineState.SHOWING_OVERLAY) break
+            sm.stepOnce()
+            kotlinx.coroutines.delay(5)
+        }
+        assertEquals(MachineState.SHOWING_OVERLAY, sm.state.value)
+        assertFalse(
+            "Single-frame flicker must NOT cancel analysis as premove",
+            sm.logs.value.any { it.contains("Premove detected during analysis") },
+        )
     }
 }

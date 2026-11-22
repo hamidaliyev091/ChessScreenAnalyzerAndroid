@@ -307,4 +307,87 @@ class YoloLocatorAndChangeDetectorTest {
         assertTrue("Expected fallback IoU >= 0.96, got $iou (${result.rect})", iou >= 0.96f)
         assertTrue(locator.lastDiagnosticMessage.contains("FallbackGrid="))
     }
+
+    @Test
+    fun `CheckerboardFallbackLocator localizes offset 480x480 split-screen board and textured holiday 8x8 board`() {
+        val imgW = 1440
+        val imgH = 3168
+
+        // (a) Offset 480x480 split-screen board at (520, 310)
+        val offsetBoard = ScreenRect(520, 310, 480, 480)
+        val offsetBuf = ByteBuffer.allocateDirect(imgW * imgH * 4)
+        for (y in 0 until imgH) {
+            val rowOff = y * imgW * 4
+            val inY = y in offsetBoard.top until offsetBoard.bottom
+            for (x in 0 until imgW) {
+                val off = rowOff + x * 4
+                val inX = x in offsetBoard.left until offsetBoard.right
+                if (inX && inY) {
+                    val r = ((y - offsetBoard.top) * 8) / offsetBoard.height
+                    val c = ((x - offsetBoard.left) * 8) / offsetBoard.width
+                    val light = (r + c) % 2 == 0
+                    offsetBuf.put(off, (if (light) 235 else 95).toByte())
+                    offsetBuf.put(off + 1, (if (light) 230 else 125).toByte())
+                    offsetBuf.put(off + 2, (if (light) 205 else 85).toByte())
+                } else {
+                    offsetBuf.put(off, 32.toByte())
+                    offsetBuf.put(off + 1, 34.toByte())
+                    offsetBuf.put(off + 2, 40.toByte())
+                }
+                offsetBuf.put(off + 3, 255.toByte())
+            }
+        }
+        offsetBuf.rewind()
+
+        val offsetRes = CheckerboardFallbackLocator.locateBoardFallback(offsetBuf, imgW, imgH, imgW * 4, 4)
+        assertNotNull("Must detect offset 480x480 split-screen board", offsetRes)
+        val offsetIou = SobelBoardSnapper.boxIoU(offsetRes!!.rect, offsetBoard)
+        assertTrue("Expected offset board IoU >= 0.94, got $offsetIou (${offsetRes.rect})", offsetIou >= 0.94f)
+
+        // (b) Textured/patterned holiday-style 8x8 board (wood-grain/snowflakes + crisp square borders)
+        val holidayBoard = ScreenRect(120, 820, 1200, 1200)
+        val holidayBuf = ByteBuffer.allocateDirect(imgW * imgH * 4)
+        for (y in 0 until imgH) {
+            val rowOff = y * imgW * 4
+            val inY = y in holidayBoard.top until holidayBoard.bottom
+            for (x in 0 until imgW) {
+                val off = rowOff + x * 4
+                val inX = x in holidayBoard.left until holidayBoard.right
+                if (inX && inY) {
+                    val lx = x - holidayBoard.left
+                    val ly = y - holidayBoard.top
+                    val c = (lx * 8) / holidayBoard.width
+                    val r = (ly * 8) / holidayBoard.height
+                    val cellW = holidayBoard.width / 8
+                    val cellH = holidayBoard.height / 8
+                    val inCellX = lx % cellW
+                    val inCellY = ly % cellH
+                    val onBorder = inCellX <= 2 || inCellX >= cellW - 3 || inCellY <= 2 || inCellY >= cellH - 3
+                    val light = (r + c) % 2 == 0
+                    // Textured stripes + snowflake speckles inside tiles
+                    val texture = (((lx * 7 + ly * 11) % 29) - 14)
+                    val baseR = if (light) 210 + texture else 60 + texture
+                    val baseG = if (light) 225 + texture else 110 + texture
+                    val baseB = if (light) 235 + texture else 80 + texture
+                    val rr = if (onBorder) 28 else baseR.coerceIn(0, 255)
+                    val gg = if (onBorder) 32 else baseG.coerceIn(0, 255)
+                    val bb = if (onBorder) 36 else baseB.coerceIn(0, 255)
+                    holidayBuf.put(off, rr.toByte())
+                    holidayBuf.put(off + 1, gg.toByte())
+                    holidayBuf.put(off + 2, bb.toByte())
+                } else {
+                    holidayBuf.put(off, 24.toByte())
+                    holidayBuf.put(off + 1, 28.toByte())
+                    holidayBuf.put(off + 2, 34.toByte())
+                }
+                holidayBuf.put(off + 3, 255.toByte())
+            }
+        }
+        holidayBuf.rewind()
+
+        val holidayRes = CheckerboardFallbackLocator.locateBoardFallback(holidayBuf, imgW, imgH, imgW * 4, 4)
+        assertNotNull("Must detect textured holiday 8x8 board", holidayRes)
+        val holidayIou = SobelBoardSnapper.boxIoU(holidayRes!!.rect, holidayBoard)
+        assertTrue("Expected textured holiday board IoU >= 0.94, got $holidayIou (${holidayRes.rect})", holidayIou >= 0.94f)
+    }
 }

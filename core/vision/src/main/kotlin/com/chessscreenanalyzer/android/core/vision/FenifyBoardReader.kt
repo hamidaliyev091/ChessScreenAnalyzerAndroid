@@ -78,6 +78,7 @@ data class NeuralBoardRead(
     val resolvedOrientation: BoardOrientation,
     val latencyMs: Float,
     val provider: String,
+    val ambiguousColorSquares: Set<Int> = emptySet(),
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -90,7 +91,8 @@ data class NeuralBoardRead(
             minConfidence == other.minConfidence &&
             resolvedOrientation == other.resolvedOrientation &&
             latencyMs == other.latencyMs &&
-            provider == other.provider
+            provider == other.provider &&
+            ambiguousColorSquares == other.ambiguousColorSquares
     }
 
     override fun hashCode(): Int {
@@ -103,6 +105,7 @@ data class NeuralBoardRead(
         result = 31 * result + resolvedOrientation.hashCode()
         result = 31 * result + latencyMs.hashCode()
         result = 31 * result + provider.hashCode()
+        result = 31 * result + ambiguousColorSquares.hashCode()
         return result
     }
 }
@@ -143,10 +146,22 @@ class FenifyBoardReader(
                 rgba, imgWidth, imgHeight, rowStride, pixelStride, cropRect,
                 blackBottomFlip = true, sourceIsBgr = sourceIsBgr,
             )
-            val screenPieces = List(64) { i -> pieces[(7 - i / 8) * 8 + (7 - i % 8)] }
-            return NeuralBoardRead(
+            val verified = PieceColorVerifier.verifyAndCorrect(
+                rgba = rgba,
+                imgWidth = imgWidth,
+                imgHeight = imgHeight,
+                rowStride = rowStride,
+                pixelStride = pixelStride,
+                cropRect = cropRect,
                 pieceChars = pieces,
-                screenPieces = screenPieces,
+                squareConfidences = confs,
+                squareProbs64x13 = probs,
+                resolvedOrientation = BoardOrientation.BLACK_BOTTOM,
+                sourceIsBgr = sourceIsBgr,
+            )
+            return NeuralBoardRead(
+                pieceChars = verified.correctedPieces,
+                screenPieces = verified.correctedScreenPieces,
                 squareConfidences = confs,
                 squareProbs64x13 = probs,
                 meanConfidence = confs.average().toFloat(),
@@ -154,6 +169,7 @@ class FenifyBoardReader(
                 resolvedOrientation = BoardOrientation.BLACK_BOTTOM,
                 latencyMs = latMs,
                 provider = backend.providerName,
+                ambiguousColorSquares = verified.ambiguousSquares,
             )
         }
 
@@ -162,9 +178,22 @@ class FenifyBoardReader(
             blackBottomFlip = false, sourceIsBgr = sourceIsBgr,
         )
         if (orientation == BoardOrientation.WHITE_BOTTOM) {
-            return NeuralBoardRead(
+            val verified = PieceColorVerifier.verifyAndCorrect(
+                rgba = rgba,
+                imgWidth = imgWidth,
+                imgHeight = imgHeight,
+                rowStride = rowStride,
+                pixelStride = pixelStride,
+                cropRect = cropRect,
                 pieceChars = rawPieces,
-                screenPieces = rawPieces.toList(),
+                squareConfidences = rawConfs,
+                squareProbs64x13 = rawProbs,
+                resolvedOrientation = BoardOrientation.WHITE_BOTTOM,
+                sourceIsBgr = sourceIsBgr,
+            )
+            return NeuralBoardRead(
+                pieceChars = verified.correctedPieces,
+                screenPieces = verified.correctedScreenPieces,
                 squareConfidences = rawConfs,
                 squareProbs64x13 = rawProbs,
                 meanConfidence = rawConfs.average().toFloat(),
@@ -172,6 +201,7 @@ class FenifyBoardReader(
                 resolvedOrientation = BoardOrientation.WHITE_BOTTOM,
                 latencyMs = lat1,
                 provider = backend.providerName,
+                ambiguousColorSquares = verified.ambiguousSquares,
             )
         }
 
@@ -196,9 +226,22 @@ class FenifyBoardReader(
                 else -> false
             }
             if (useFlipped) {
-                return NeuralBoardRead(
+                val verified = PieceColorVerifier.verifyAndCorrect(
+                    rgba = rgba,
+                    imgWidth = imgWidth,
+                    imgHeight = imgHeight,
+                    rowStride = rowStride,
+                    pixelStride = pixelStride,
+                    cropRect = cropRect,
                     pieceChars = flipPieces,
-                    screenPieces = rawPieces.toList(),
+                    squareConfidences = flipConfs,
+                    squareProbs64x13 = flipProbs,
+                    resolvedOrientation = BoardOrientation.BLACK_BOTTOM,
+                    sourceIsBgr = sourceIsBgr,
+                )
+                return NeuralBoardRead(
+                    pieceChars = verified.correctedPieces,
+                    screenPieces = verified.correctedScreenPieces,
                     squareConfidences = flipConfs,
                     squareProbs64x13 = flipProbs,
                     meanConfidence = flipMean,
@@ -206,13 +249,27 @@ class FenifyBoardReader(
                     resolvedOrientation = BoardOrientation.BLACK_BOTTOM,
                     latencyMs = totalLat,
                     provider = backend.providerName,
+                    ambiguousColorSquares = verified.ambiguousSquares,
                 )
             }
         }
 
-        return NeuralBoardRead(
+        val verified = PieceColorVerifier.verifyAndCorrect(
+            rgba = rgba,
+            imgWidth = imgWidth,
+            imgHeight = imgHeight,
+            rowStride = rowStride,
+            pixelStride = pixelStride,
+            cropRect = cropRect,
             pieceChars = rawPieces,
-            screenPieces = rawPieces.toList(),
+            squareConfidences = rawConfs,
+            squareProbs64x13 = rawProbs,
+            resolvedOrientation = BoardOrientation.WHITE_BOTTOM,
+            sourceIsBgr = sourceIsBgr,
+        )
+        return NeuralBoardRead(
+            pieceChars = verified.correctedPieces,
+            screenPieces = verified.correctedScreenPieces,
             squareConfidences = rawConfs,
             squareProbs64x13 = rawProbs,
             meanConfidence = rawMean,
@@ -220,6 +277,7 @@ class FenifyBoardReader(
             resolvedOrientation = BoardOrientation.WHITE_BOTTOM,
             latencyMs = lat1,
             provider = backend.providerName,
+            ambiguousColorSquares = verified.ambiguousSquares,
         )
     }
 

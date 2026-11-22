@@ -259,4 +259,52 @@ class OverlayCoordinatorAndHudTest {
         coordinator.destroy()
         Shadows.shadowOf(Looper.getMainLooper()).idle()
     }
+
+    @Test
+    fun `FloatingHudPillView syncs Resume label and suppresses crimson ARMED when paused or disarmAlertActive`() {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val display = ScreenRect(0, 0, 1080, 2400)
+        val board = ScreenRect(40, 600, 1000, 1000)
+        val lp = OverlayWindowManager.createHudPillParams(20, 200, flagSecure = false)
+        val hud = FloatingHudPillView(
+            context = context,
+            windowManager = wm,
+            displayBounds = display,
+            layoutParams = lp,
+        )
+
+        hud.updateHudState(
+            state = MachineState.IDLE,
+            evalText = "+0.25",
+            paused = false,
+            armed = true,
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            boardRegion = board,
+        )
+        assertEquals("Pause", hud.getStartPauseButtonTextForTest())
+        assertEquals("ARMED", hud.getArmButtonTextForTest())
+
+        // Auto-disarm alert must show Resume (never Pause) and suppress ARMED
+        hud.showDisarmAlert("AUTOPLAY PAUSED: verification failed")
+        assertEquals("⚠ Verify failed", hud.getEvalLabelTextForTest())
+        assertEquals("Resume", hud.getStartPauseButtonTextForTest())
+        assertEquals("Arm", hud.getArmButtonTextForTest())
+
+        // Resuming via Start/Resume click clears alert and restores Pause
+        hud.performStartPauseClick()
+        assertEquals("Pause", hud.getStartPauseButtonTextForTest())
+        assertEquals("+0.25", hud.getEvalLabelTextForTest())
+
+        // Explicit PAUSED state also shows Resume and suppresses crimson ARMED
+        hud.updateHudState(
+            state = MachineState.PAUSED,
+            evalText = "+0.25",
+            paused = true,
+            armed = true,
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            boardRegion = board,
+        )
+        assertEquals("Resume", hud.getStartPauseButtonTextForTest())
+        assertEquals("Arm", hud.getArmButtonTextForTest())
+    }
 }

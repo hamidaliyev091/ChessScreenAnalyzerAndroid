@@ -98,6 +98,7 @@ data class YoloDetectionResult(
     val score: Float,
     val latencyMs: Float,
     val provider: String,
+    val lowPieceConfidenceHint: Boolean = false,
 )
 
 /**
@@ -189,6 +190,9 @@ class YoloBoardLocator(
 
         var bestBox: ScreenRect? = null
         var bestRank = -1.0f
+        var bestLowPieceConfHint = false
+        var bestFallbackBox: ScreenRect? = null
+        var bestFallbackRank = -1.0f
         val edgeTol = max(8, (imgWidth * 0.045f).toInt())
 
         for ((rawBox, yoloConf) in candidates) {
@@ -247,7 +251,16 @@ class YoloBoardLocator(
                 val acceptable = validPl ||
                     read.meanConfidence >= 0.70f ||
                     (read.meanConfidence >= 0.58f && nonEmptyPieces in 0..36 && gridScore >= 0.42f)
-                if (!acceptable) continue
+                if (!acceptable) {
+                    if (gridScore >= 0.55f || yoloConf >= 0.65f) {
+                        val fbRank = max(yoloConf * 0.60f + gridScore * 0.30f, gridScore * 0.75f)
+                        if (fbRank > bestFallbackRank) {
+                            bestFallbackRank = fbRank
+                            bestFallbackBox = box
+                        }
+                    }
+                    continue
+                }
                 rank = max(
                     yoloConf * (0.45f + 0.55f * read.meanConfidence) + (if (validPl) 0.25f else 0.0f),
                     yoloConf * 0.35f + gridScore * 0.25f + read.meanConfidence * 0.25f + (if (validPl) 0.15f else 0.0f),
@@ -257,18 +270,26 @@ class YoloBoardLocator(
             if (rank > bestRank) {
                 bestRank = rank
                 bestBox = box
+                bestLowPieceConfHint = false
             }
+        }
+
+        if (bestBox == null && bestFallbackBox != null) {
+            bestBox = bestFallbackBox
+            bestRank = bestFallbackRank
+            bestLowPieceConfHint = true
         }
 
         val chosen = bestBox
         if (chosen != null) {
             val score = min(1.0f, bestRank)
-            lastDiagnosticMessage = "Detect: YOLO=${candidates.size} cands, locked=${chosen.left},${chosen.top},${chosen.width}x${chosen.height} score=${"%.2f".format(score)} provider=${backend.providerName}"
+            lastDiagnosticMessage = "Detect: YOLO=${candidates.size} cands, locked=${chosen.left},${chosen.top},${chosen.width}x${chosen.height} score=${"%.2f".format(score)} provider=${backend.providerName}${if (bestLowPieceConfHint) " [low-piece-conf]" else ""}"
             return YoloDetectionResult(
                 rect = chosen,
                 score = score,
                 latencyMs = lastLatencyMs,
                 provider = backend.providerName,
+                lowPieceConfidenceHint = bestLowPieceConfHint,
             )
         }
 

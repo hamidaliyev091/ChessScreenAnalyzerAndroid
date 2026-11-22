@@ -159,6 +159,15 @@ class NeuralBoardTracker(
         lastLatencyMs = read.latencyMs
 
         if (!FenValidator.validatePlacement(read.pieceChars).isValid) {
+            val currentForInvalid = board
+            if (currentForInvalid != null) {
+                val prefColor = if (preferredTurn == "b") Piece.BLACK else Piece.WHITE
+                val clockBlocksFlip = clockTurnHint == ClockTurnState.OPPONENT_CLOCK_ACTIVE &&
+                    currentForInvalid.sideToMove != prefColor
+                tryDisambiguateSingleSquareColorByLegalMove(currentForInvalid, read, clockBlocksFlip)?.let {
+                    return it
+                }
+            }
             return null
         }
 
@@ -242,6 +251,11 @@ class NeuralBoardTracker(
             return commitBoard(twoPly, read.pieceChars)
         }
 
+        // Legal-move-first single-square color disambiguation before falling back to a position jump
+        tryDisambiguateSingleSquareColorByLegalMove(currentBoard, read, clockBlocksFlip)?.let {
+            return it
+        }
+
         // Debounced position jump adoption (>= jumpStabilityFrames consecutive high-confidence frames)
         val highConfJump = read.meanConfidence >= jumpMinMeanConfidence && read.minConfidence >= 0.50f
         if (!highConfJump) {
@@ -263,11 +277,31 @@ class NeuralBoardTracker(
         val jumpTurn = when (clockTurnHint) {
             ClockTurnState.MY_CLOCK_ACTIVE -> preferredTurn
             ClockTurnState.OPPONENT_CLOCK_ACTIVE -> if (preferredTurn == "w") "b" else "w"
-            ClockTurnState.UNKNOWN -> null
+            ClockTurnState.UNKNOWN -> inferTurnFromJumpDiff(currentBoard, read.pieceChars)
         }
-        val jumpedBoard = buildInitialBoard(read.pieceChars, jumpTurn) ?: return null
+        val jumpedBoard = buildInitialBoard(
+            pieceChars = read.pieceChars,
+            turnOverride = jumpTurn,
+            fullmoveHint = currentBoard.fullmoveNumber.coerceAtLeast(1),
+        ) ?: return null
         turnConfirmedByMove = false
         return commitBoard(jumpedBoard, read.pieceChars)
+    }
+
+    fun forceSyncFen(fen: String): Boolean {
+        val syncedBoard = ChessBoard.fromFenOrNull(fen) ?: return false
+        val pieces = FenValidator.parseFenPlacement(fen) ?: return false
+        board = syncedBoard
+        calibrated = true
+        lastFen = syncedBoard.fen()
+        lastPieceChars = pieces
+        turnConfirmedByMove = true
+        expectedPromotion = null
+        pendingJumpKey = null
+        pendingJumpCount = 0
+        pendingFlippedPlacement = null
+        pendingFlippedCount = 0
+        return true
     }
 
     fun isMovePlayed(
@@ -348,21 +382,156 @@ class NeuralBoardTracker(
         }
     }
 
-    private fun buildInitialBoard(pieceChars: List<Char?>, turnOverride: String? = null): ChessBoard? {
+    private fun buildInitialBoard(
+        pieceChars: List<Char?>,
+        turnOverride: String? = null,
+        fullmoveHint: Int = 1,
+    ): ChessBoard? {
+        val fullmove = fullmoveHint.coerceAtLeast(1)
         val placement = FenValidator.buildFen(pieceChars).substringBefore(' ')
-        if (placement == ChessBoard.STARTING_BOARD_FEN && (turnOverride == null || turnOverride == "w")) {
+        if (placement == ChessBoard.STARTING_BOARD_FEN &&
+            fullmove == 1 &&
+            (turnOverride == null || turnOverride == "w")
+        ) {
             return ChessBoard.startingPosition()
         }
         val castling = BoardDiffMatcher.inferCastlingRights(pieceChars)
         val firstTurn = if (turnOverride == "w" || turnOverride == "b") turnOverride else preferredTurn
         val altTurn = if (firstTurn == "w") "b" else "w"
         for (turn in listOf(firstTurn, altTurn)) {
-            val cand = FenValidator.buildFen(pieceChars, turn, castling, "-", 0, 1)
+            val cand = FenValidator.buildFen(pieceChars, turn, castling, "-", 0, fullmove)
             if (!FenValidator.validate(cand).isValid) continue
             val b = ChessBoard.fromFenOrNull(cand)
             if (b != null) return b
         }
         return null
+    }
+
+    private fun tryDisambiguateSingleSquareColorByLegalMove(
+        currentBoard: ChessBoard,
+        read: NeuralBoardRead,
+        clockBlocksFlip: Boolean,
+    ): String? {
+        val raw = read.pieceChars
+        if (raw.size != 64) return null
+
+        val wkCount = raw.count { it == 'K' }
+        val bkCount = raw.count { it == 'k' }
+        val candidates = LinkedHashSet<Int>()
+
+        fun isEligible(fenIdx: Int): Boolean {
+            val ch = raw[fenIdx] ?: return false
+            if (ch == 'K' && wkCount <= 1) return false
+            if (ch == 'k' && bkCount <= 1) return false
+            return true
+        }
+
+        fun differsFromCurrent(fenIdx: Int): Boolean {
+            val curChar = Piece.toChar(currentBoard.pieceAt(SquareIndex.fromFenIndex(fenIdx)))
+            return curChar != raw[fenIdx]
+        }
+
+        // 1. Ambiguous squares that differ from currentBoard or hold a Queen
+        for (sqIdx in read.ambiguousColorSquares) {
+            if (sqIdx in 0 until 64 && isEligible(sqIdx)) {
+                val ch = raw[sqIdx]
+                if (differsFromCurrent(sqIdx) || ch == 'Q' || ch == 'q') {
+                    candidates.add(sqIdx)
+                }
+            }
+        }
+        // 2. Any other occupied square that differs from currentBoard
+        for (sqIdx in 0 until 64) {
+            if (isEligible(sqIdx) && differsFromCurrent(sqIdx)) {
+                candidates.add(sqIdx)
+            }
+        }
+        // 3. Any square holding a Queen
+        for (sqIdx in 0 until 64) {
+            val ch = raw[sqIdx]
+            if (isEligible(sqIdx) && (ch == 'Q' || ch == 'q')) {
+                candidates.add(sqIdx)
+            }
+        }
+
+        if (candidates.isEmpty()) return null
+
+        // Pass 1: 1-ply legal move
+        for (sqIdx in candidates) {
+            val mutated = raw.toMutableList()
+            mutated[sqIdx] = PieceColorVerifier.flipCase(mutated[sqIdx]!!)
+            if (!FenValidator.validatePlacement(mutated).isValid) continue
+            val mutatedPlacement = FenValidator.buildFen(mutated).substringBefore(' ')
+            val onePly = BoardDiffMatcher.matchOnePly(currentBoard, mutatedPlacement)
+            if (onePly != null) {
+                turnConfirmedByMove = true
+                return commitBoard(onePly, mutated)
+            }
+        }
+
+        // Pass 2: Flipped-turn 1-ply (only when turn wasn't yet confirmed and clock allows)
+        if (!clockBlocksFlip && !turnConfirmedByMove) {
+            val flippedTurnBoard = currentBoard.copy().apply {
+                sideToMove = Piece.oppositeColor(sideToMove)
+                epSquare = SquareIndex.NO_SQUARE
+            }
+            if (FenValidator.validateBoard(flippedTurnBoard).isValid) {
+                for (sqIdx in candidates) {
+                    val mutated = raw.toMutableList()
+                    mutated[sqIdx] = PieceColorVerifier.flipCase(mutated[sqIdx]!!)
+                    if (!FenValidator.validatePlacement(mutated).isValid) continue
+                    val mutatedPlacement = FenValidator.buildFen(mutated).substringBefore(' ')
+                    val altNext = BoardDiffMatcher.matchOnePly(flippedTurnBoard, mutatedPlacement)
+                    if (altNext != null) {
+                        turnConfirmedByMove = true
+                        return commitBoard(altNext, mutated)
+                    }
+                }
+            }
+        }
+
+        // Pass 3: 2-ply legal move sequence
+        for (sqIdx in candidates) {
+            val mutated = raw.toMutableList()
+            mutated[sqIdx] = PieceColorVerifier.flipCase(mutated[sqIdx]!!)
+            if (!FenValidator.validatePlacement(mutated).isValid) continue
+            val mutatedPlacement = FenValidator.buildFen(mutated).substringBefore(' ')
+            val twoPly = BoardDiffMatcher.matchTwoPly(currentBoard, mutatedPlacement)
+            if (twoPly != null) {
+                turnConfirmedByMove = true
+                return commitBoard(twoPly, mutated)
+            }
+        }
+
+        return null
+    }
+
+    private fun inferTurnFromJumpDiff(
+        prevBoard: ChessBoard,
+        newPieces: List<Char?>,
+    ): String? {
+        if (newPieces.size != 64) return null
+        var whiteLeft = 0
+        var whiteArrived = 0
+        var blackLeft = 0
+        var blackArrived = 0
+        for (fenIdx in 0 until 64) {
+            val prevCh = Piece.toChar(prevBoard.pieceAt(SquareIndex.fromFenIndex(fenIdx)))
+            val newCh = newPieces[fenIdx]
+            if (prevCh == newCh) continue
+            if (prevCh != null) {
+                if (prevCh.isUpperCase()) whiteLeft++ else blackLeft++
+            }
+            if (newCh != null) {
+                if (newCh.isUpperCase()) whiteArrived++ else blackArrived++
+            }
+        }
+        return when {
+            blackArrived >= 1 && whiteArrived == 0 && (blackLeft >= 1 || whiteLeft >= 1) -> "w"
+            whiteArrived >= 1 && blackArrived == 0 && (whiteLeft >= 1 || blackLeft >= 1) -> "b"
+            whiteArrived > 0 && blackArrived > 0 -> preferredTurn
+            else -> null
+        }
     }
 
     private fun commitBoard(next: ChessBoard, pieceChars: List<Char?>): String {

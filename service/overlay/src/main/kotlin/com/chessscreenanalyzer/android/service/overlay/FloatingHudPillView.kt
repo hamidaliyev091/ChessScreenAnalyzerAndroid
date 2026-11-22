@@ -147,6 +147,11 @@ class FloatingHudPillView(
         }
 
         startPauseBtn = makeActionChip("Pause", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+            if (disarmAlertActive) {
+                disarmAlertActive = false
+                disarmAlertText = null
+                refreshVisuals()
+            }
             callbacks.onTogglePause()
         }
         autoDetectBtn = makeActionChip("Detect", COLOR_CHIP_BG, COLOR_SKY) {
@@ -163,6 +168,11 @@ class FloatingHudPillView(
             callbacks.onSelectRegion()
         }
         armBtn = makeActionChip("Arm", COLOR_CHIP_BG, COLOR_TEXT_SECONDARY) {
+            if (disarmAlertActive) {
+                disarmAlertActive = false
+                disarmAlertText = null
+                refreshVisuals()
+            }
             callbacks.onToggleArm()
         }
         sideBtn = makeActionChip("Auto", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
@@ -211,11 +221,12 @@ class FloatingHudPillView(
         orientation: BoardOrientation,
         boardRegion: ScreenRect?,
     ) {
+        val wasPaused = currentPaused
         currentState = state
         currentEvalText = formatCompactEval(evalText, paused, state)
         currentPaused = paused
         currentArmed = armed
-        if (armed) {
+        if (armed || (wasPaused && !paused)) {
             disarmAlertActive = false
             disarmAlertText = null
         }
@@ -232,7 +243,7 @@ class FloatingHudPillView(
         disarmAlertActive = true
         disarmAlertText = when {
             reason.contains("promo", ignoreCase = true) -> "⚠ Promo failed"
-            reason.contains("verify", ignoreCase = true) -> "⚠ Verify failed"
+            reason.contains("verif", ignoreCase = true) -> "⚠ Verify failed"
             else -> "⚠ PAUSED"
         }
         refreshVisuals()
@@ -273,16 +284,19 @@ class FloatingHudPillView(
     }
 
     /** Public button accessors for UI interactions and Robolectric tests. */
-    fun performStartPauseClick() = callbacks.onTogglePause()
+    fun performStartPauseClick() = startPauseBtn.performClick()
     fun performAutoDetectClick() = callbacks.onAutoDetect()
     fun performRegionClick() = callbacks.onSelectRegion()
-    fun performArmClick() = callbacks.onToggleArm()
+    fun performArmClick() = armBtn.performClick()
     fun performSideClick() = callbacks.onCycleOrientation()
     fun performStopClick() {
         callbacks.onStopCapture()
         callbacks.onEmergencyStop()
     }
     fun performCloseAllClick() = callbacks.onCloseAll()
+    fun getStartPauseButtonTextForTest(): String = startPauseBtn.text.toString()
+    fun getArmButtonTextForTest(): String = armBtn.text.toString()
+    fun getEvalLabelTextForTest(): String = evalLabel.text.toString()
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -343,11 +357,13 @@ class FloatingHudPillView(
     }
 
     private fun refreshVisuals() {
+        val isPausedOrAlert = currentPaused || currentState == MachineState.PAUSED || disarmAlertActive
+        val effectivelyArmed = currentArmed && !isPausedOrAlert
         evalLabel.text = if (disarmAlertActive) (disarmAlertText ?: "⚠ PAUSED") else currentEvalText
         evalLabel.setTextColor(if (disarmAlertActive) COLOR_AMBER else COLOR_TEXT_PRIMARY)
         val dotColor = when {
             disarmAlertActive -> COLOR_AMBER
-            currentArmed -> COLOR_CRIMSON
+            effectivelyArmed -> COLOR_CRIMSON
             currentPaused || currentState == MachineState.PAUSED -> COLOR_MUTED
             currentState == MachineState.CALIBRATE || currentState == MachineState.REGION_SELECT -> COLOR_AMBER
             currentState == MachineState.ANALYZING || currentState == MachineState.DETECTED_MOVE -> COLOR_SKY
@@ -359,17 +375,17 @@ class FloatingHudPillView(
             dp(1.5f),
             when {
                 disarmAlertActive -> COLOR_AMBER
-                currentArmed -> COLOR_CRIMSON
+                effectivelyArmed -> COLOR_CRIMSON
                 else -> COLOR_BORDER
             },
         )
 
-        startPauseBtn.text = if (currentPaused) "Start" else "Pause"
-        startPauseBtn.setTextColor(if (currentPaused) COLOR_EMERALD else COLOR_TEXT_PRIMARY)
+        startPauseBtn.text = if (isPausedOrAlert) "Resume" else "Pause"
+        startPauseBtn.setTextColor(if (isPausedOrAlert) COLOR_EMERALD else COLOR_TEXT_PRIMARY)
 
-        armBtn.text = if (currentArmed) "ARMED" else "Arm"
-        armBtn.setTextColor(if (currentArmed) Color.WHITE else COLOR_TEXT_SECONDARY)
-        (armBtn.background as? GradientDrawable)?.setColor(if (currentArmed) COLOR_CRIMSON_DARK else COLOR_CHIP_BG)
+        armBtn.text = if (effectivelyArmed) "ARMED" else "Arm"
+        armBtn.setTextColor(if (effectivelyArmed) Color.WHITE else COLOR_TEXT_SECONDARY)
+        (armBtn.background as? GradientDrawable)?.setColor(if (effectivelyArmed) COLOR_CRIMSON_DARK else COLOR_CHIP_BG)
 
         sideBtn.text = when (currentOrientation) {
             BoardOrientation.AUTO -> "Auto"

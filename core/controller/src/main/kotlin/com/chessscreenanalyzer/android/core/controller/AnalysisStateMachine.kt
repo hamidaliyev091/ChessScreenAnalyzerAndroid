@@ -2,6 +2,7 @@ package com.chessscreenanalyzer.android.core.controller
 
 import com.chessscreenanalyzer.android.core.chess.BoardDiffMatcher
 import com.chessscreenanalyzer.android.core.chess.ChessBoard
+import com.chessscreenanalyzer.android.core.chess.FenValidator
 import com.chessscreenanalyzer.android.core.chess.Move
 import com.chessscreenanalyzer.android.core.chess.Piece
 import com.chessscreenanalyzer.android.core.engine.ClockTimeManager
@@ -192,6 +193,7 @@ class AnalysisStateMachine(
     private var verifyRetries: Int = 0
     private var autoplayLocked: Boolean = false
     private var lastAutoclickedFen: String? = null
+    private var lastArmedWaitingForOpponentAtMs: Long = 0L
     private var executeOnAnalysisReady: Boolean = false
     private var pendingPromotionMove: String? = null
     private var promoSlotRetries: Int = 0
@@ -558,7 +560,13 @@ class AnalysisStateMachine(
     private suspend fun processCommand(cmd: FsmCommand) {
         when (cmd) {
             is FsmCommand.EmergencyAbort -> handleEmergencyAbortCommand()
-            is FsmCommand.TogglePause -> setPausedInternal(!paused)
+            is FsmCommand.TogglePause -> {
+                if (!paused && autoplayLocked) {
+                    runResync()
+                } else {
+                    setPausedInternal(!paused)
+                }
+            }
             is FsmCommand.SetPaused -> setPausedInternal(cmd.paused)
             is FsmCommand.SetMode -> applyModeInternal(cmd.mode)
             is FsmCommand.SetOrientation -> applyOrientationInternal(cmd.orientation)
@@ -602,7 +610,7 @@ class AnalysisStateMachine(
         emitTelemetry(force = true)
     }
 
-    private fun setPausedInternal(shouldPause: Boolean) {
+    private suspend fun setPausedInternal(shouldPause: Boolean) {
         paused = shouldPause
         if (shouldPause) {
             cancelAnalysis()
@@ -610,9 +618,26 @@ class AnalysisStateMachine(
             reportStatus("Analysis paused")
             transitionTo(MachineState.PAUSED)
         } else {
+            autoplayLocked = false
+            verifyRetries = 0
+            lastAutoclickedFen = null
+            overlayController?.setWarning(null, _boardRegion.value)
             reportStatus("Analysis resumed")
             if (currentState == MachineState.PAUSED) {
                 transitionTo(MachineState.IDLE)
+            }
+            val region = _boardRegion.value
+            val tracker = effectiveTracker
+            if (isCaptureActive() && region != null && region.isValid && tracker != null) {
+                val frame = captureCleanFrame(allowTempHide = false)
+                val freshFen = frame?.use { f -> tracker.detect(f, region) }
+                if (freshFen != null) {
+                    lastStableFen = freshFen
+                    if (!checkGameOver(freshFen) && fenTurn(freshFen) == ourColor) {
+                        lastBaseFen = freshFen
+                        transitionTo(MachineState.DETECTED_MOVE)
+                    }
+                }
             }
         }
         emitTelemetry(force = true)
@@ -649,10 +674,22 @@ class AnalysisStateMachine(
             executeOnAnalysisReady = false
             synchronized(safetyLock) { armedTargetPackage = null }
         } else {
+            val wasLockedOrPaused = autoplayLocked || paused || currentState == MachineState.PAUSED
             autoplayLocked = false
             verifyRetries = 0
             promoSlotRetries = 0
             retryPromoSlotOnly = false
+            if (paused || currentState == MachineState.PAUSED) {
+                paused = false
+                lastAutoclickedFen = null
+                if (currentState == MachineState.PAUSED) {
+                    transitionTo(MachineState.IDLE)
+                }
+            }
+            if (wasLockedOrPaused) {
+                lastAutoclickedFen = null
+            }
+            overlayController?.setWarning(null, _boardRegion.value)
             if (config.mode != AppMode.AUTOCLICK) {
                 config = config.copy(mode = AppMode.AUTOCLICK).sanitized()
                 _configFlow.value = config
@@ -664,6 +701,21 @@ class AnalysisStateMachine(
             synchronized(safetyLock) {
                 val fg = latestForegroundPackage
                 armedTargetPackage = if (fg != null && fg != ownPackageName) fg else null
+            }
+            val region = _boardRegion.value
+            val tracker = effectiveTracker
+            if (isCaptureActive() &&
+                region != null &&
+                region.isValid &&
+                tracker != null &&
+                currentState == MachineState.IDLE &&
+                (tracker.lastFen == null || wasLockedOrPaused)
+            ) {
+                val frame = captureCleanFrame(allowTempHide = false)
+                val freshFen = frame?.use { f -> tracker.detect(f, region) }
+                if (freshFen != null) {
+                    lastStableFen = freshFen
+                }
             }
         }
         reportStatus(if (armed) "Autoclick ARMED" else "Autoclick disarmed")
@@ -1030,8 +1082,14 @@ class AnalysisStateMachine(
 
         val physRect = detected.rect
         saveRegionInternal(physRect)
-        reportStatus("Detected board (${physRect.width}×${physRect.height} px)")
-        overlayController?.flashBoardLocked(physRect, 1400L)
+        if (detected.lowPieceConfidenceHint) {
+            appendLog("WARN", NOVELTY_SPRITE_HINT)
+            reportStatus(NOVELTY_SPRITE_HINT)
+            overlayController?.setWarning(NOVELTY_SPRITE_HINT, physRect)
+        } else {
+            reportStatus("Detected board (${physRect.width}×${physRect.height} px)")
+            overlayController?.flashBoardLocked(physRect, 1400L)
+        }
 
         detectionFailures = 0
         autoplayLocked = false
@@ -1080,16 +1138,32 @@ class AnalysisStateMachine(
         }
 
         val tracker = effectiveTracker
+        lastArmedWaitingForOpponentAtMs = 0L
         if (tracker != null && tracker.calibrated) {
             val frame = captureCleanFrame(allowTempHide = false)
             val detectedFen = frame?.use { f -> tracker.detect(f, region) }
                 ?: tracker.lastFen
                 ?: lastStableFen
             if (detectedFen != null) {
-                lastStableFen = detectedFen
+                val clockBlocks = config.adaptiveClockEnabled &&
+                    effectiveClockSnapshot().turnState == ClockTurnState.OPPONENT_CLOCK_ACTIVE
+                val effectiveFen = if (!clockBlocks && fenTurn(detectedFen) != ourColor) {
+                    val overridden = forceFenTurn(detectedFen, ourColor)
+                    if (overridden != null) {
+                        tracker.forceSyncFen(overridden)
+                        appendLog("INFO", "Resync turn override: forcing sideToMove=$ourColor")
+                        overridden
+                    } else {
+                        detectedFen
+                    }
+                } else {
+                    detectedFen
+                }
+                lastStableFen = effectiveFen
+                lastBaseFen = effectiveFen
                 reportStatus("Resync successful — tracking resumed")
                 emitTelemetry(force = true)
-                if (!checkGameOver(detectedFen) && fenTurn(detectedFen) == ourColor) {
+                if (!checkGameOver(effectiveFen) && fenTurn(effectiveFen) == ourColor) {
                     transitionTo(MachineState.DETECTED_MOVE)
                 } else {
                     transitionTo(MachineState.IDLE)
@@ -1219,7 +1293,21 @@ class AnalysisStateMachine(
             return
         }
         detectionFailures++
-        if (detectionFailures == 3) {
+        val tracker = effectiveTracker
+        val lockedRegion = _boardRegion.value
+        if (detectionFailures == 2 &&
+            lockedRegion != null &&
+            lockedRegion.isValid &&
+            boardReader != null &&
+            tracker != null &&
+            (!tracker.calibrated || tracker.lastConfidence < config.confidenceThreshold)
+        ) {
+            appendLog("WARN", NOVELTY_SPRITE_HINT)
+            reportStatus(NOVELTY_SPRITE_HINT)
+            if (overlayEnabled) {
+                overlayController?.setWarning(NOVELTY_SPRITE_HINT, lockedRegion)
+            }
+        } else if (detectionFailures == 3) {
             reportStatus("No chessboard detected in selected region — click Select Region or Auto-Detect")
         } else if (detectionFailures >= CALIBRATE_MAX_FAILURES) {
             detectionFailures = 0
@@ -1479,6 +1567,8 @@ class AnalysisStateMachine(
 
     private suspend fun handleAnalyzing() {
         var premoveCounter = 0
+        var premoveConfirmCount = 0
+        var premoveCandidatePlacement: String? = null
 
         while (!stopRequested.get()) {
             processPendingCommands()
@@ -1488,12 +1578,25 @@ class AnalysisStateMachine(
 
             premoveCounter++
             if (premoveCounter >= 5) {
-                premoveCounter = 0
-                if (detectPositionChangeDuringAnalysis()) {
-                    appendLog("INFO", "Premove detected during analysis – cancelling")
-                    cancelAnalysis()
-                    transitionTo(MachineState.IDLE)
-                    return
+                val changedPlacement = detectChangedPlacementDuringAnalysis()
+                if (changedPlacement != null) {
+                    if (changedPlacement == premoveCandidatePlacement) {
+                        premoveConfirmCount++
+                    } else {
+                        premoveCandidatePlacement = changedPlacement
+                        premoveConfirmCount = 1
+                    }
+                    if (premoveConfirmCount >= 2) {
+                        appendLog("INFO", "Premove detected during analysis – cancelling")
+                        cancelAnalysis()
+                        transitionTo(MachineState.IDLE)
+                        return
+                    }
+                    premoveCounter = 4
+                } else {
+                    premoveConfirmCount = 0
+                    premoveCandidatePlacement = null
+                    premoveCounter = 0
                 }
             }
 
@@ -2036,8 +2139,11 @@ class AnalysisStateMachine(
 
     private fun verifySuccess(fen: String?) {
         lastAutoclickedFen = lastBaseFen ?: lastStableFen
-        if (fen != null) {
-            lastStableFen = fen
+        val targetFen = fen ?: expectedFen ?: effectiveTracker?.lastFen ?: lastStableFen
+        if (targetFen != null) {
+            effectiveTracker?.forceSyncFen(targetFen)
+            lastStableFen = targetFen
+            lastBaseFen = targetFen
         }
         verifyRetries = 0
         pendingPromotionMove = null
@@ -2070,12 +2176,33 @@ class AnalysisStateMachine(
             return
         }
 
-        val curFen = tracker?.lastFen ?: lastBaseFen ?: lastStableFen
+        var curFen = tracker?.lastFen ?: lastBaseFen ?: lastStableFen
         if (curFen == null || checkGameOver(curFen)) return
 
         if (fenTurn(curFen) != ourColor) {
-            reportStatus("Autoclick ARMED — waiting for opponent move")
-            return
+            val now = monotonicNowMs()
+            val clockBlocks = config.adaptiveClockEnabled &&
+                effectiveClockSnapshot().turnState == ClockTurnState.OPPONENT_CLOCK_ACTIVE
+            val isDoubleArmOverride = !clockBlocks &&
+                lastArmedWaitingForOpponentAtMs > 0L &&
+                (now - lastArmedWaitingForOpponentAtMs) <= 3_000L
+            val forcedFen = if (isDoubleArmOverride) forceFenTurn(curFen, ourColor) else null
+            if (forcedFen != null) {
+                lastArmedWaitingForOpponentAtMs = 0L
+                tracker?.forceSyncFen(forcedFen)
+                lastStableFen = forcedFen
+                lastBaseFen = forcedFen
+                lastAutoclickedFen = null
+                appendLog("INFO", "Double-Arm turn override: forcing sideToMove=$ourColor on $forcedFen")
+                reportStatus("Turn override ($ourColor) — analyzing now")
+                curFen = forcedFen
+            } else {
+                lastArmedWaitingForOpponentAtMs = now
+                reportStatus("Autoclick ARMED — waiting for opponent move")
+                return
+            }
+        } else {
+            lastArmedWaitingForOpponentAtMs = 0L
         }
 
         if (lastAutoclickedFen != null && fensMatch(curFen, lastAutoclickedFen!!)) {
@@ -2354,16 +2481,32 @@ class AnalysisStateMachine(
         val region = _boardRegion.value ?: return false
         val frame = captureCleanFrame(allowTempHide = overlayVisible) ?: return false
         val fen = frame.use { f -> tracker.detect(f, region) } ?: return false
-        return fensMatch(fen, base)
+        if (fensMatch(fen, base)) return true
+
+        // Require a 2nd agreeing non-matching frame before discarding a completed analysis
+        val confirmFrame = captureCleanFrame(allowTempHide = overlayVisible) ?: return false
+        val confirmFen = confirmFrame.use { f -> tracker.detect(f, region) } ?: return false
+        return fensMatch(confirmFen, base)
     }
 
-    private suspend fun detectPositionChangeDuringAnalysis(): Boolean {
-        val tracker = effectiveTracker ?: return false
-        val region = _boardRegion.value ?: return false
-        val frame = captureCleanFrame(allowTempHide = overlayVisible) ?: return false
-        val fen = frame.use { f -> tracker.detect(f, region) } ?: return false
-        if (expectedFen != null && fensMatch(fen, expectedFen!!)) return false
-        return fen != lastStableFen
+    private suspend fun detectChangedPlacementDuringAnalysis(): String? {
+        val tracker = effectiveTracker ?: return null
+        val region = _boardRegion.value ?: return null
+        val frame = captureCleanFrame(allowTempHide = overlayVisible) ?: return null
+        val fen = frame.use { f -> tracker.detect(f, region) } ?: return null
+        if (expectedFen != null && fensMatch(fen, expectedFen!!)) return null
+        if (fen == lastStableFen) return null
+        return fen.trim().substringBefore(' ')
+    }
+
+    private fun forceFenTurn(fen: String, targetTurn: String): String? {
+        val pieces = FenValidator.parseFenPlacement(fen) ?: return null
+        val parts = fen.trim().split(Regex("\\s+"))
+        val castling = parts.getOrNull(2) ?: "-"
+        val fullmove = parts.getOrNull(5)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val cand = FenValidator.buildFen(pieces, targetTurn, castling, "-", 0, fullmove)
+        if (!FenValidator.validate(cand).isValid) return null
+        return ChessBoard.fromFenOrNull(cand)?.fen()
     }
 
     private fun clearOverlay() {
@@ -2582,6 +2725,8 @@ class AnalysisStateMachine(
         const val FIRST_FRAME_WAIT_MS = 600L
         const val TELEMETRY_THROTTLE_MS = 250L
         const val DEFAULT_OWN_PACKAGE = "com.chessscreenanalyzer.android"
+        const val NOVELTY_SPRITE_HINT =
+            "Board found, but custom piece artwork has low confidence — switch to standard 2D pieces (Neo/Classic) for reliable tracking"
 
         fun resolveInitialOrientation(configured: BoardOrientation): BoardOrientation =
             if (configured == BoardOrientation.BLACK_BOTTOM) {
