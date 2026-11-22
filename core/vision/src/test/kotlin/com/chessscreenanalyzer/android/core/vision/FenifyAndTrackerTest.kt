@@ -1,0 +1,226 @@
+package com.chessscreenanalyzer.android.core.vision
+
+import com.chessscreenanalyzer.android.core.chess.ChessBoard
+import com.chessscreenanalyzer.android.core.chess.FenValidator
+import com.chessscreenanalyzer.android.core.model.BoardOrientation
+import com.chessscreenanalyzer.android.core.model.ScreenRect
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.FloatBuffer
+
+private class FakeBoardReaderBackend(
+    fenQueue: List<String>,
+    private val emitLogits: Boolean = false,
+    private val primaryProb: Float = 0.998f,
+) : BoardReaderBackend {
+    private val queue = ArrayDeque(fenQueue)
+    var calls: Int = 0
+    var lastInput: FloatArray? = null
+
+    override val providerName: String = "XNNPACK"
+
+    override fun isReady(): Boolean = true
+
+    override fun run(inputTensor: FloatBuffer): FloatArray {
+        calls++
+        val snap = FloatArray(inputTensor.capacity())
+        for (i in snap.indices) snap[i] = inputTensor.get(i)
+        lastInput = snap
+
+        val fen = if (queue.size > 1) queue.removeFirst() else queue.first()
+        val pieces = FenValidator.parseFenPlacement(fen)!!
+        val out = FloatArray(64 * 13) { if (emitLogits) -5.0f else 1e-4f }
+        for (r in 0 until 8) {
+            for (c in 0 until 8) {
+                val sq = (7 - r) * 8 + c
+                val ch = pieces[r * 8 + c]
+                val clsId = FenifyBoardReader.READER_CLASSES.indexOf(ch)
+                out[sq * 13 + clsId] = if (emitLogits) 8.0f else primaryProb
+            }
+        }
+        return out
+    }
+}
+
+class FenifyAndTrackerTest {
+    private fun findContractsFile(): File {
+        val candidates = listOf(
+            File("contracts/parity_vectors.json"),
+            File("../contracts/parity_vectors.json"),
+            File("../../contracts/parity_vectors.json"),
+        )
+        return candidates.firstOrNull { it.isFile }
+            ?: error("Could not locate contracts/parity_vectors.json")
+    }
+
+    private fun mirrorPlacementFen(fen: String): String {
+        val pieces = FenValidator.parseFenPlacement(fen)!!
+        val mirrored = List(64) { i -> pieces[(7 - i / 8) * 8 + (7 - i % 8)] }
+        return FenValidator.buildFen(mirrored)
+    }
+
+    @Test
+    fun decodeAppliesBottomUpOrderAndSoftmaxGuardOnRawLogits() {
+        val fakeLogits = FakeBoardReaderBackend(listOf(ChessBoard.STARTING_FEN), emitLogits = true)
+        val reader = FenifyBoardReader(fakeLogits)
+        val dummy = ByteArray(400 * 400 * 3)
+        val read = reader.readBoardFromBgr(dummy, 400, 400, orientation = BoardOrientation.WHITE_BOTTOM)
+        assertNotNull(read)
+        read!!
+        assertEquals(FenValidator.parseFenPlacement(ChessBoard.STARTING_FEN), read.pieceChars)
+        assertTrue("Softmax guard should normalize logits to probabilities near 1.0", read.meanConfidence > 0.99f)
+        val row0Sum = read.squareProbs64x13[0].sum()
+        assertEquals(1.0f, row0Sum, 1e-4f)
+    }
+
+    @Test
+    fun autoOrientationInfersWhiteAndBlackBottomWithSecondFlipPass() {
+        val cxb5 = "rnbqkbnr/p3pppp/8/1p6/2pPP3/8/1P3PPP/RNBQKBNR w - - 0 1"
+        val wbPieces = FenValidator.parseFenPlacement(cxb5)!!
+        assertEquals(BoardOrientation.WHITE_BOTTOM, FenifyBoardReader.inferOrientationFromPieces(wbPieces))
+
+        val bbScreen = FenValidator.parseFenPlacement(mirrorPlacementFen(cxb5))!!
+        assertEquals(BoardOrientation.BLACK_BOTTOM, FenifyBoardReader.inferOrientationFromPieces(bbScreen))
+
+        val backend = FakeBoardReaderBackend(listOf(mirrorPlacementFen(cxb5), cxb5))
+        val reader = FenifyBoardReader(backend)
+        val read = reader.readBoardFromBgr(ByteArray(400 * 400 * 3), 400, 400, orientation = BoardOrientation.AUTO)!!
+        assertEquals(BoardOrientation.BLACK_BOTTOM, read.resolvedOrientation)
+        assertEquals(2, backend.calls)
+        assertEquals(wbPieces, read.pieceChars)
+    }
+
+    @Test
+    fun trackerHandlesMidgameFrame1AttachTurnCorrectionTwoPlyPromotionsAndJumps() {
+        val cxb5 = "rnbqkbnr/p3pppp/8/1p6/2pPP3/8/1P3PPP/RNBQKBNR w KQkq - 0 1"
+        val afterE5 = "rnbqkbnr/p3pppp/8/1p2P3/2pP4/8/1P3PPP/RNBQKBNR w KQkq - 0 1"
+        val b = ChessBoard.fromFen(cxb5).apply {
+            pushUci("e4e5")
+            pushUci("e7e6")
+        }
+        val after2Ply = b.fen()
+
+        val reader = FenifyBoardReader(FakeBoardReaderBackend(listOf(cxb5, afterE5, after2Ply)))
+        val tracker = NeuralBoardTracker(
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            preferredTurn = "b",
+            reader = reader,
+        )
+        val rgba = ByteBuffer.allocateDirect(400 * 400 * 4)
+        val crop = ScreenRect(0, 0, 400, 400)
+
+        val fen1 = tracker.detect(rgba, 400, 400, 400 * 4, 4, crop)!!
+        assertTrue(fen1.startsWith("rnbqkbnr/p3pppp/8/1p6/2pPP3/8/1P3PPP/RNBQKBNR b KQkq"))
+
+        // Auto-corrects turn when White plays e4e5 -> now Black to move
+        val fen2 = tracker.detect(rgba, 400, 400, 400 * 4, 4, crop)!!
+        assertTrue(fen2.startsWith("rnbqkbnr/p3pppp/8/1p2P3/2pP4/8/1P3PPP/RNBQKBNR b KQkq"))
+
+        // 2-ply match directly from cxb5 -> after2Ply
+        val tracker2 = NeuralBoardTracker(
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            preferredTurn = "w",
+            reader = FenifyBoardReader(FakeBoardReaderBackend(listOf(cxb5, after2Ply))),
+        )
+        assertTrue(tracker2.detect(rgba, 400, 400, 400 * 4, 4, crop)!!.startsWith("rnbqkbnr/p3pppp"))
+        assertEquals(after2Ply, tracker2.detect(rgba, 400, 400, 400 * 4, 4, crop))
+
+        // Underpromotion n
+        val promoPre = "4k3/2P5/8/8/8/8/8/4K3 w - - 0 1"
+        val promoPost = "2N1k3/8/8/8/8/8/8/4K3 b - - 0 1"
+        val tracker3 = NeuralBoardTracker(
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            preferredTurn = "w",
+            reader = FenifyBoardReader(FakeBoardReaderBackend(listOf(promoPre, promoPost))),
+        )
+        assertNotNull(tracker3.detect(rgba, 400, 400, 400 * 4, 4, crop))
+        val fenP = tracker3.detect(rgba, 400, 400, 400 * 4, 4, crop)!!
+        assertEquals("2N1k3/8/8/8/8/8/8/4K3", fenP.substringBefore(' '))
+    }
+
+    @Test
+    fun trackerReplaysParityVectorDiffsAndEnforcesJumpConfidenceGate() {
+        val root = Json.parseToJsonElement(findContractsFile().readText()).jsonObject
+        val diffs = root.getValue("diffs").jsonArray
+        assertTrue(diffs.isNotEmpty())
+
+        val rgba = ByteBuffer.allocateDirect(400 * 400 * 4)
+        val crop = ScreenRect(0, 0, 400, 400)
+        for (item in diffs) {
+            val obj = item.jsonObject
+            val baseFen = obj.getValue("base_fen").jsonPrimitive.content
+            val targetBoardFen = obj.getValue("target_board_fen").jsonPrimitive.content
+            val targetTurn = obj.getValue("target_turn").jsonPrimitive.content
+
+            // Direct BoardDiffMatcher contract check against full FEN (including EP square)
+            val baseBoard = ChessBoard.fromFen(baseFen)
+            val moves = obj.getValue("moves").jsonArray.map { it.jsonPrimitive.content }
+            val matched = if (moves.size == 1) {
+                com.chessscreenanalyzer.android.core.chess.BoardDiffMatcher.matchOnePly(baseBoard, targetBoardFen)
+            } else {
+                com.chessscreenanalyzer.android.core.chess.BoardDiffMatcher.matchTwoPly(baseBoard, targetBoardFen)
+            }
+            assertNotNull("Diff $moves from $baseFen must match", matched)
+            assertEquals(targetBoardFen, matched!!.boardFen())
+            assertEquals(targetTurn, if (matched.sideToMove == com.chessscreenanalyzer.android.core.chess.Piece.WHITE) "w" else "b")
+
+            // NeuralBoardTracker end-to-end check (when baseFen has an active EP square from prior unseen move,
+            // seed the preceding double-push so tracker naturally acquires EP state before the capture)
+            val epField = baseFen.split(' ')[3]
+            val fensToFeed = if (epField != "-") {
+                val preEpBoard = "8/2p1k3/8/3P4/8/8/4K3/8 b - - 0 1"
+                listOf(preEpBoard, baseFen, "$targetBoardFen $targetTurn - - 0 1")
+            } else {
+                listOf(baseFen, "$targetBoardFen $targetTurn - - 0 1")
+            }
+            val tracker = NeuralBoardTracker(
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                preferredTurn = fensToFeed.first().split(' ')[1],
+                reader = FenifyBoardReader(FakeBoardReaderBackend(fensToFeed)),
+            )
+            repeat(fensToFeed.size - 1) {
+                assertNotNull(tracker.detect(rgba, 400, 400, 400 * 4, 4, crop))
+            }
+            val outFen = tracker.detect(rgba, 400, 400, 400 * 4, 4, crop)!!
+            assertEquals(targetBoardFen, outFen.substringBefore(' '))
+            assertEquals(targetTurn, outFen.split(' ')[1])
+        }
+
+        // Low-confidence jump (mean < 0.82) requires 2 consecutive matching reads
+        val mid = "rnbqkbnr/p3pppp/8/1p6/2pPP3/8/1P3PPP/RNBQKBNR w - - 0 1"
+        val end = "8/5pk1/6p1/8/3Q4/8/5PPP/6K1 w - - 0 1"
+        val lowConfTracker = NeuralBoardTracker(
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            preferredTurn = "w",
+            reader = FenifyBoardReader(FakeBoardReaderBackend(listOf(mid, end, end), primaryProb = 0.75f)),
+        )
+        assertNotNull(lowConfTracker.detect(rgba, 400, 400, 400 * 4, 4, crop))
+        assertNull("First low-conf jump should wait for 2nd confirmation", lowConfTracker.detect(rgba, 400, 400, 400 * 4, 4, crop))
+        val adopted = lowConfTracker.detect(rgba, 400, 400, 400 * 4, 4, crop)!!
+        assertEquals("8/5pk1/6p1/8/3Q4/8/5PPP/6K1", adopted.substringBefore(' '))
+    }
+
+    @Test
+    fun isMovePlayedAndSelfCheckBehaveCleanly() {
+        val afterMove = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+        val tracker = NeuralBoardTracker(
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            reader = FenifyBoardReader(FakeBoardReaderBackend(listOf(afterMove))),
+        )
+        val rgba = ByteBuffer.allocateDirect(400 * 400 * 4)
+        val crop = ScreenRect(0, 0, 400, 400)
+        assertTrue(tracker.isMovePlayed(rgba, 400, 400, 400 * 4, 4, crop, "e2", "e4"))
+        assertFalse(tracker.isMovePlayed(rgba, 400, 400, 400 * 4, 4, crop, "e4", "e5"))
+        assertTrue(tracker.selfCheck(rgba, 400, 400, 400 * 4, 4, crop).first)
+    }
+}

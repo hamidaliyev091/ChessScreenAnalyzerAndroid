@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2026-11-22T04:50:40.489923+00:00",
+  "selected_format": "FP32",
+  "gate_passed": false,
+  "models": {
+    "chess_yolo.onnx": {
+      "file": "chess_yolo.onnx",
+      "format": "FP32",
+      "size_bytes": 103737229,
+      "sha256": "6FDEF8213AB818A71C69250E61E213A7B5471FFB05C0FAE485E7D96040F9642C",
+      "source_fp32_size_bytes": 103737229,
+      "source_fp32_sha256": "6FDEF8213AB818A71C69250E61E213A7B5471FFB05C0FAE485E7D96040F9642C"
+    },
+    "board_reader.onnx": {
+      "file": "board_reader.onnx",
+      "format": "FP32",
+      "size_bytes": 124685248,
+      "sha256": "D214BDFED75C730B1BD8B1605D96540974F660A56C9B6ABBDAC8414044538DFE",
+      "source_fp32_size_bytes": 124685248,
+      "source_fp32_sha256": "D214BDFED75C730B1BD8B1605D96540974F660A56C9B6ABBDAC8414044538DFE"
+    }
+  },
+  "benchmark": {
+    "gate_passed": false,
+    "gate_thresholds": {
+      "min_square_agreement": 0.999,
+      "min_yolo_iou": 0.98
+    },
+    "board_reader": {
+      "num_boards": 81,
+      "num_squares": 5184,
+      "fp16_vs_fp32_square_agreement": 0.998843,
+      "fp16_vs_fp32_square_agreement_pct": 99.8843,
+      "fp16_vs_fp32_board_agreement": 0.925926,
+      "fp32_gt_square_accuracy": 0.835352,
+      "fp16_gt_square_accuracy": 0.834766,
+      "max_abs_prob_diff": 0.079161,
+      "mean_abs_prob_diff": 9.098e-05,
+      "fp32_mean_cpu_ms": 354.55,
+      "fp16_mean_cpu_ms": 356.03,
+      "mismatched_boards": [
+        {
+          "board_idx": 5,
+          "tag": "promo_pre_c7c8",
+          "theme": "lichess_purple",
+          "matched": 63
+        },
+        {
+          "board_idx": 13,
+          "tag": "parity_3",
+          "theme": "lichess_purple",
+          "matched": 63
+        },
+        {
+          "board_idx": 29,
+          "tag": "parity_29",
+          "theme": "lichess_purple",
+          "matched": 63
+        },
+        {
+          "board_idx": 53,
+          "tag": "parity_2750",
+          "theme": "lichess_purple",
+          "matched": 63
+        },
+        {
+          "board_idx": 61,
+          "tag": "parity_3750",
+          "theme": "lichess_purple",
+          "matched": 63
+        },
+        {
+          "board_idx": 63,
+          "tag": "parity_4000",
+          "theme": "chesscom_ice",
+          "matched": 63
+        }
+      ]
+    },
+    "chess_yolo": {
+      "num_scenes": 16,
+      "fp16_vs_fp32_mean_iou": 0.997937,
+      "fp16_vs_fp32_min_iou": 0.995954,
+      "fp32_gt_mean_iou": 0.993982,
+      "fp16_gt_mean_iou": 0.994497,
+      "fp32_mean_cpu_ms": 1056.5,
+      "fp16_mean_cpu_ms": 1118.31,
+      "failures": []
+    }
+  }
+}
