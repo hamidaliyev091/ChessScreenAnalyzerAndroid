@@ -90,5 +90,21 @@ class ClockDetectorTest {
         assertEquals(ClockTurnState.UNKNOWN, blankSnap.turnState)
         assertNull(blankSnap.myTimeMs)
         assertNull(blankSnap.opponentTimeMs)
+
+        // Untimed bot game: stray text/clock in only top band -> must stay UNKNOWN with null times
+        detector.reset()
+        val oneBandOnly = ClockDetector.renderSyntheticClockFrame(
+            imgWidth = w,
+            imgHeight = h,
+            boardRect = boardRect,
+            topText = "05:00",
+            bottomText = "----",
+            topActiveGreen = true,
+            bottomActiveGreen = false,
+        )
+        val oneBandSnap = detector.detect(oneBandOnly, w, h, w * 4, 4, boardRect, nowMs = 3_000L)
+        assertEquals(ClockTurnState.UNKNOWN, oneBandSnap.turnState)
+        assertNull(oneBandSnap.myTimeMs)
+        assertNull(oneBandSnap.opponentTimeMs)
     }
 }

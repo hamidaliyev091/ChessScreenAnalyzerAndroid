@@ -77,6 +77,7 @@ class AnalysisStateMachine(
     private val gateIdleOnFrameChange: Boolean = true,
     private val verifyTimeoutMs: Long = DEFAULT_VERIFY_TIMEOUT_MS,
     private val verifyPollIntervalMs: Long = DEFAULT_VERIFY_POLL_INTERVAL_MS,
+    private val verifyInitialSettleMs: Long = DEFAULT_VERIFY_INITIAL_SETTLE_MS,
     private val maxVerifyRetries: Int = DEFAULT_MAX_VERIFY_RETRIES,
     private val maxDetectionFailures: Int = DEFAULT_MAX_DETECTION_FAILURES,
     private val transientCooldownMs: Long = 400L,
@@ -1016,6 +1017,10 @@ class AnalysisStateMachine(
             }.getOrNull()
         }
 
+        if (locator.lastDiagnosticMessage.isNotBlank()) {
+            appendLog("INFO", locator.lastDiagnosticMessage)
+        }
+
         if (detected == null || !detected.rect.isValid) {
             appendLog("WARN", "Auto-detect could not locate a chessboard on screen")
             reportStatus("No chessboard detected — try Select Region")
@@ -1756,7 +1761,7 @@ class AnalysisStateMachine(
         val toSq = move.substring(2, 4)
         val promotion: Char? = if (move.length > 4) move[4] else null
         pendingPromotionMove = if (promotion != null) move else null
-        val profileOverride = dispatcher.inferredAppProfile.value ?: config.promotionProfile
+        val profileOverride = dispatcher.inferredAppProfile.value
 
         // Slot-only promotion retry (never re-drag fromSq -> toSq while picker scrim is open)
         if (retryPromoSlotOnly && promotion != null) {
@@ -1779,8 +1784,11 @@ class AnalysisStateMachine(
             }
             appendLog("WARN", "Promotion slot retry failed for $move")
             autoplayLocked = true
+            autoclickArmed = false
+            moveDispatcher?.setArmed(false)
             pendingPromotionMove = null
             reportStatus("AUTOPLAY PAUSED: promotion picker unresolved — check the board and resync")
+            overlayController?.notifyAutoDisarmAlert(statusMessage)
             transitionTo(MachineState.IDLE)
             return
         }
@@ -1861,6 +1869,7 @@ class AnalysisStateMachine(
                     moveDispatcher?.setArmed(false)
                     pendingPromotionMove = null
                     reportStatus("AUTOPLAY PAUSED: move dispatch failed — check the board and resync")
+                    overlayController?.notifyAutoDisarmAlert(statusMessage)
                     transitionTo(MachineState.IDLE)
                 }
             }
@@ -1877,9 +1886,18 @@ class AnalysisStateMachine(
         val promoPending = (pendingPromotionMove?.length ?: 0) > 4
         val region = _boardRegion.value
 
+        if (!promoPending && verifyInitialSettleMs > 0L) {
+            sleepInterruptible(verifyInitialSettleMs)
+            processPendingCommands()
+            if (stopRequested.get() || currentState != MachineState.VERIFYING) {
+                return
+            }
+        }
+
         val deadlineMs = monotonicNowMs() + verifyTimeoutMs
         var sawCapture = false
         var sawFen = false
+        var pollIndex = 0
 
         while (!stopRequested.get()) {
             processPendingCommands()
@@ -1897,7 +1915,7 @@ class AnalysisStateMachine(
                 sawCapture = true
                 val (fen, movePlayedOcc) = frame.use { f ->
                     val detFen = effectiveTracker?.detect(f, region!!)
-                    val occ = if (detFen == null && !promoPending && fromSq != null && toSq != null) {
+                    val occ = if (detFen == null && !promoPending && pollIndex >= 1 && fromSq != null && toSq != null) {
                         effectiveTracker?.isMovePlayed(f, region!!, fromSq, toSq) == true
                     } else {
                         false
@@ -1926,20 +1944,21 @@ class AnalysisStateMachine(
                         verifySuccess(fen)
                         return
                     }
-                    if (!promoPending && fromSq != null && toSq != null &&
+                    if (!promoPending && pollIndex >= 1 && fromSq != null && toSq != null &&
                         captureCleanCheckMovePlayed(region!!, fromSq, toSq)
                     ) {
                         appendLog("WARN", "Verification FEN mismatch, but occupancy confirms move landed")
-                        verifySuccess(effectiveTracker?.lastFen ?: lastStableFen)
+                        verifySuccess(expectedFen ?: effectiveTracker?.lastFen ?: lastStableFen)
                         return
                     }
                 } else if (movePlayedOcc) {
                     appendLog("WARN", "Verification FEN null, but occupancy confirms non-promotion move landed")
-                    verifySuccess(effectiveTracker?.lastFen ?: lastStableFen)
+                    verifySuccess(expectedFen ?: effectiveTracker?.lastFen ?: lastStableFen)
                     return
                 }
             }
 
+            pollIndex++
             val rem = deadlineMs - monotonicNowMs()
             if (rem <= 0L) break
             sleepInterruptible(minOf(verifyPollIntervalMs, rem))
@@ -1955,28 +1974,30 @@ class AnalysisStateMachine(
             return
         }
 
-        if (!sawFen) {
-            if (promoPending) {
-                if (promoSlotRetries < 1 && moveDispatcher != null) {
-                    promoSlotRetries++
-                    retryPromoSlotOnly = true
-                    appendLog("WARN", "Promotion picker still occluding board — retrying promotion slot only")
-                    reportStatus("Retrying promotion slot click...")
-                    transitionTo(MachineState.CLICKING)
-                    return
-                }
-                appendLog("ERROR", "Promotion picker unresolved after slot retry — pausing autoplay until resync")
-                reportStatus("AUTOPLAY PAUSED: promotion picker unresolved — check the board and resync")
-                autoplayLocked = true
-                verifyRetries = 0
-                pendingPromotionMove = null
-                promoSlotRetries = 0
-                retryPromoSlotOnly = false
-                effectiveTracker?.setExpectedPromotion(null)
-                transitionTo(MachineState.IDLE)
+        if (promoPending) {
+            if (promoSlotRetries < 1 && moveDispatcher != null) {
+                promoSlotRetries++
+                retryPromoSlotOnly = true
+                appendLog("WARN", "Promotion picker unresolved (sawFen=$sawFen) — retrying promotion slot only")
+                reportStatus("Retrying promotion slot click...")
+                transitionTo(MachineState.CLICKING)
                 return
             }
+            appendLog("ERROR", "Promotion picker unresolved after slot retry — pausing autoplay until resync")
+            reportStatus("AUTOPLAY PAUSED: promotion picker unresolved — check the board and resync")
+            autoplayLocked = true
+            autoclickArmed = false
+            moveDispatcher?.setArmed(false)
+            pendingPromotionMove = null
+            promoSlotRetries = 0
+            retryPromoSlotOnly = false
+            effectiveTracker?.setExpectedPromotion(null)
+            overlayController?.notifyAutoDisarmAlert(statusMessage)
+            transitionTo(MachineState.IDLE)
+            return
+        }
 
+        if (!sawFen) {
             appendLog("WARN", "Verification detection returned null")
             verifyRetries = 0
             transitionTo(MachineState.IDLE)
@@ -1999,6 +2020,7 @@ class AnalysisStateMachine(
         promoSlotRetries = 0
         retryPromoSlotOnly = false
         effectiveTracker?.setExpectedPromotion(null)
+        overlayController?.notifyAutoDisarmAlert(statusMessage)
         transitionTo(MachineState.IDLE)
     }
 
@@ -2534,6 +2556,7 @@ class AnalysisStateMachine(
 
     private fun appendLog(level: String, message: String) {
         val line = "${timeFmt.format(Date())} [$level] $message"
+        runCatching { android.util.Log.i("ChessScreenAnalyzer", "[$level] $message") }
         val snapshot = synchronized(logLock) {
             logRing.addLast(line)
             while (logRing.size > MAX_LOG_LINES) {
@@ -2548,6 +2571,7 @@ class AnalysisStateMachine(
         const val MAX_LOG_LINES = 250
         const val DEFAULT_VERIFY_TIMEOUT_MS = 1_500L
         const val DEFAULT_VERIFY_POLL_INTERVAL_MS = 150L
+        const val DEFAULT_VERIFY_INITIAL_SETTLE_MS = 320L
         const val DEFAULT_MAX_VERIFY_RETRIES = 2
         const val DEFAULT_MAX_DETECTION_FAILURES = 20
         const val CALIBRATE_MAX_FAILURES = 10

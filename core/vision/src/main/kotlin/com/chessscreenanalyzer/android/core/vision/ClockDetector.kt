@@ -75,7 +75,8 @@ class ClockDetector(
         val topReading = readClockBand(rgba, rowStride, pixelStride, x0, topY0, x1, topY1, sourceIsBgr)
         val bottomReading = readClockBand(rgba, rowStride, pixelStride, x0, botY0, x1, botY1, sourceIsBgr)
 
-        if (topReading == null && bottomReading == null) {
+        // Require both opponent and player clocks so untimed bot games never trigger false clock states
+        if (topReading == null || bottomReading == null) {
             return ClockSnapshot()
         }
 

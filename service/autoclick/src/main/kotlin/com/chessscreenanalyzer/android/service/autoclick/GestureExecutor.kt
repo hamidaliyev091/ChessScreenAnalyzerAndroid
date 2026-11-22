@@ -132,6 +132,28 @@ class GestureExecutor(
         return dispatcher.dispatch(stroke, null)
     }
 
+    /**
+     * Deliberate dead-center tap stroke (85 ms) for promotion picker buttons so mobile web
+     * `#promotion-choice` `pointerdown`/`click` handlers fire reliably.
+     */
+    suspend fun tapPromotionPoint(
+        x: Int,
+        y: Int,
+        region: ScreenRect,
+    ): Boolean {
+        if (!isSafeToDispatch() || !region.isValid) return false
+        val (cx, cy) = clampPoint(x, y, region)
+        val stroke = GestureStrokeSpec(
+            startX = cx.toFloat(),
+            startY = cy.toFloat(),
+            endX = cx.toFloat(),
+            endY = cy.toFloat(),
+            startTimeMs = 0L,
+            durationMs = PROMO_TAP_DURATION_MS,
+        )
+        return dispatcher.dispatch(stroke, null)
+    }
+
     /** Compute clamped, jittered, and (for drag) back-gesture-safe coordinates for a square. */
     internal fun computeDragEndpoint(
         square: String,
@@ -301,6 +323,7 @@ class GestureExecutor(
 
     companion object {
         const val TAP_DURATION_MS: Long = 50L
+        const val PROMO_TAP_DURATION_MS: Long = 85L
         const val MIN_TAP_PAUSE_MS: Long = 75L
         const val MAX_TAP_PAUSE_MS: Long = 115L
         const val MIN_DRAG_DURATION_MS: Long = 160L

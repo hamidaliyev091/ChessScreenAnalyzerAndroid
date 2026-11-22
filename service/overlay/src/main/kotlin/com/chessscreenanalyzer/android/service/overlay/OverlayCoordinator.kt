@@ -154,7 +154,9 @@ class OverlayCoordinator(
             message.contains("error", ignoreCase = true) ||
                 message.contains("stopped", ignoreCase = true) ||
                 message.contains("single-app", ignoreCase = true) ||
-                message.contains("lost", ignoreCase = true)
+                message.contains("lost", ignoreCase = true) ||
+                message.contains("paused", ignoreCase = true) ||
+                message.contains("failed", ignoreCase = true)
             )
         val effectiveRegion = region ?: renderState.region
         val sentinel = if (message != null && _flagSecureMode.value != FlagSecureMode.PASS_THROUGH) {
@@ -178,6 +180,26 @@ class OverlayCoordinator(
                     sentinelPoint = sentinel,
                 )
             }
+        }
+    }
+
+    fun notifyAutoDisarmAlert(reason: String) {
+        runCatching {
+            val vibrator = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                context.getSystemService(android.os.VibratorManager::class.java)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
+            }
+            if (vibrator?.hasVibrator() == true) {
+                vibrator.vibrate(
+                    android.os.VibrationEffect.createWaveform(longArrayOf(0L, 120L, 80L, 160L), -1),
+                )
+            }
+        }
+        runOnMain {
+            hudPillView?.showDisarmAlert(reason)
+            setWarning(reason, null)
         }
     }
 

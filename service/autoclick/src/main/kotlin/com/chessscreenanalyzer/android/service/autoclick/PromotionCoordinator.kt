@@ -112,6 +112,7 @@ class PromotionCoordinator(
 
         val effProfile = resolveEffectiveProfile(profileOverride, config.promotionProfile, inferredProfile)
         val deadline = clockMs() + pollTimeoutMs
+        var isFirstPoll = true
 
         while (true) {
             if (!gestureExecutor.isSafeToDispatch()) {
@@ -119,10 +120,16 @@ class PromotionCoordinator(
             }
 
             var usedBlockingWait = false
-            val frame = frameSource.acquireLatestFrame() ?: run {
+            val frame = if (isFirstPoll) {
                 usedBlockingWait = true
-                frameSource.acquireNextNonNullFrame(pollIntervalMs)
+                frameSource.acquireNextNonNullFrame(pollIntervalMs) ?: frameSource.acquireLatestFrame()
+            } else {
+                frameSource.acquireLatestFrame() ?: run {
+                    usedBlockingWait = true
+                    frameSource.acquireNextNonNullFrame(pollIntervalMs)
+                }
             }
+            isFirstPoll = false
 
             if (frame != null) {
                 val action = frame.use { cur ->
@@ -147,7 +154,7 @@ class PromotionCoordinator(
                         return MoveDispatchResult(MoveDispatchStatus.LANDED_OR_CLICKED, didClickMove = true)
 
                     is PromotionAction.ClickPoint -> {
-                        val tapped = gestureExecutor.tapPoint(action.x, action.y, region, config)
+                        val tapped = gestureExecutor.tapPromotionPoint(action.x, action.y, region)
                         return when {
                             tapped -> MoveDispatchResult(MoveDispatchStatus.LANDED_OR_CLICKED, didClickMove = true)
                             !gestureExecutor.isSafeToDispatch() ->
@@ -236,11 +243,36 @@ class PromotionCoordinator(
 
                         val slotSquares = region.promotionSlotSquares(toSq, effOrientation)
                         val slotCenters = region.promotionSlotCenters(toSq, effOrientation)
+                        val distinctVertical = countDistinctPromoTypes(read, slotSquares)
+                        val hasDisks = FrameLumaSampler.hasVerticalPromotionDisks(
+                            buffer = cur.buffer,
+                            imgWidth = cur.width,
+                            imgHeight = cur.height,
+                            rowStride = cur.rowStride,
+                            pixelStride = cur.pixelStride,
+                            isBgr = cur.isBgr,
+                            boardRect = region,
+                            orientation = effOrientation,
+                            slotSquares = slotSquares,
+                        )
+                        val verticalSlotsActive = hasDisks || distinctVertical >= 2 ||
+                            !FenValidator.validatePlacement(read.pieceChars).isValid
                         val verticalMatch = findBestNeuralSlot(read, slotSquares, promoChar)
-                        if (verticalMatch != null && verticalMatch.second >= NEURAL_PROMO_CONF_THRESHOLD) {
-                            targetPoint = slotCenters[verticalMatch.first]
-                        } else {
-                            targetPoint = scanHorizontalModalPoint(
+                        targetPoint = when {
+                            promoChar == 'q' && verticalSlotsActive -> {
+                                if (distinctVertical >= 4 && verticalMatch != null && verticalMatch.second >= 0.85f) {
+                                    slotCenters[verticalMatch.first]
+                                } else {
+                                    slotCenters[0]
+                                }
+                            }
+                            verticalMatch != null && verticalMatch.second >= NEURAL_PROMO_CONF_THRESHOLD && distinctVertical >= 2 -> {
+                                slotCenters[verticalMatch.first]
+                            }
+                            verticalSlotsActive -> {
+                                slotCenters[effProfile.slotIndexFor(promoChar)]
+                            }
+                            else -> scanHorizontalModalPoint(
                                 read = read,
                                 promoChar = promoChar,
                                 prePieces = prePieces,
@@ -267,7 +299,7 @@ class PromotionCoordinator(
             val slotCenters = region.promotionSlotCenters(toSq, effOrientation)
             slotCenters[effProfile.slotIndexFor(promoChar)]
         }
-        return gestureExecutor.tapPoint(tx, ty, region, config)
+        return gestureExecutor.tapPromotionPoint(tx, ty, region)
     }
 
     private suspend fun capturePreMoveSnapshot(
@@ -394,18 +426,44 @@ class PromotionCoordinator(
                 0
             }
 
-            val noBaselineSignature = prePieces == null && preMetrics == null &&
-                countDistinctPromoTypes(read, slotSquares) >= 3
+            val hasDisks = FrameLumaSampler.hasVerticalPromotionDisks(
+                buffer = frame.buffer,
+                imgWidth = frame.width,
+                imgHeight = frame.height,
+                rowStride = frame.rowStride,
+                pixelStride = frame.pixelStride,
+                isBgr = frame.isBgr,
+                boardRect = region,
+                orientation = effOrientation,
+                slotSquares = slotSquares,
+            )
+            val distinctVertical = countDistinctPromoTypes(read, slotSquares)
+            val noBaselineSignature = prePieces == null && preMetrics == null && distinctVertical >= 3
 
             val pickerEvidence =
                 slotsClassChanged >= 2 ||
                     slotsPixelChanged >= 2 ||
                     !validPlacement ||
                     lumaDrop >= SCRIM_LUMA_DROP_THRESHOLD ||
+                    hasDisks ||
                     noBaselineSignature
 
-            // Step 2: Neural-first picker localization along inward file slots (no fromSq == empty gate)
+            val verticalSlotsActive = slotsClassChanged >= 2 ||
+                slotsPixelChanged >= 2 ||
+                hasDisks ||
+                distinctVertical >= 2
+
+            // Step 2: Vertical-first Queen & neural picker localization along inward file slots
             val verticalBest = findBestNeuralSlot(read, slotSquares, promoChar)
+            if (pickerEvidence && promoChar == 'q' && verticalSlotsActive) {
+                val idx = if (distinctVertical >= 4 && verticalBest != null && verticalBest.second >= 0.85f) {
+                    verticalBest.first
+                } else {
+                    0
+                }
+                val (cx, cy) = slotCenters[idx]
+                return PromotionAction.ClickPoint(cx, cy)
+            }
             if (verticalBest != null && verticalBest.second >= NEURAL_PROMO_CONF_THRESHOLD && pickerEvidence) {
                 val (cx, cy) = slotCenters[verticalBest.first]
                 return PromotionAction.ClickPoint(cx, cy)
@@ -423,7 +481,7 @@ class PromotionCoordinator(
                 config = config,
                 effectiveProfile = effectiveProfile,
                 profileOverride = profileOverride,
-                verticalSlotsActive = slotsClassChanged >= 2 || slotsPixelChanged >= 2,
+                verticalSlotsActive = verticalSlotsActive,
                 requireChangeEvidence = true,
             )
             if (horizontalPoint != null) {
@@ -507,7 +565,8 @@ class PromotionCoordinator(
         val geom = displayGeometryProvider()
         val isLandscape = (geom.widthPx > 0 && geom.heightPx > 0 && geom.widthPx > geom.heightPx) ||
             region.left > geom.widthPx / 6
-        val scanEnabled = profileOverride != null || isLandscape || !FenValidator.validatePlacement(read.pieceChars).isValid
+        val hasExplicitOverride = profileOverride != null && profileOverride != PromotionProfile.AUTO
+        val scanEnabled = hasExplicitOverride || isLandscape || !FenValidator.validatePlacement(read.pieceChars).isValid
         if (!scanEnabled) return null
 
         val lumaDrop = FrameLumaSampler.computeLumaDrop(preMetrics, curMetrics)
@@ -629,8 +688,8 @@ class PromotionCoordinator(
         const val DIALOG_DIFF_THRESHOLD: Float = 6.0f
         const val NEURAL_PROMO_CONF_THRESHOLD: Float = 0.45f
         const val SCRIM_LUMA_DROP_THRESHOLD: Float = 0.20f
-        const val DEFAULT_SETTLE_DELAY_MS: Long = 140L
-        const val DEFAULT_POLL_TIMEOUT_MS: Long = 1500L
+        const val DEFAULT_SETTLE_DELAY_MS: Long = 360L
+        const val DEFAULT_POLL_TIMEOUT_MS: Long = 2000L
         const val DEFAULT_POLL_INTERVAL_MS: Long = 100L
         private const val ABORT_POLL_SLICE_MS: Long = 20L
 

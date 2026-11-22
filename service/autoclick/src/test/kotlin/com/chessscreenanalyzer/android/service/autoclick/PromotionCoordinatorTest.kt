@@ -368,4 +368,57 @@ class PromotionCoordinatorTest {
         assertEquals(MoveDispatchStatus.ABORTED_OR_DISARMED, resultStatus)
         assertEquals(1, dispatched.size)
     }
+
+    @Test
+    fun lichessMobileWebC7C8qClicksVerticalSlot0EvenWhenNeuralConfidenceIsLow() = runTest {
+        val dispatched = mutableListOf<GestureStrokeSpec>()
+        val (_, coord) = newCoordinator(dispatched)
+        val preFen = "8/2P1k3/8/8/8/8/8/4K3 w - - 0 1"
+        val preFrame = solidRgbaFrame(100)
+        // Bright circular picker disks on c8/c7/c6/c5 (vertical slots) over dimmed board
+        val pickerFrame = solidRgbaFrame(
+            fillLuma = 65,
+            changedSquares = mapOf(
+                (0 to 2) to 230, // c8
+                (1 to 2) to 230, // c7
+                (2 to 2) to 230, // c6
+                (3 to 2) to 230, // c5
+            ),
+        )
+        // Landed frame after queen tap so confirmation poll finishes cleanly
+        val landedPieces = FenValidator.parseFenPlacement("2Q5/4k3/8/8/8/8/8/4K3 b - - 0 1")!!
+        val landedFrame = solidRgbaFrame(100)
+
+        val res = coord.executeMove(
+            fromSq = "c7",
+            toSq = "c8",
+            promotion = 'q',
+            frameSource = ScriptedFrameSource(listOf(preFrame, pickerFrame, landedFrame)),
+            reader = FenifyBoardReader(
+                ScriptedPromoBackend(
+                    listOf(
+                        ScriptedPromoBackend.uniformLowConfidence(),
+                        ScriptedPromoBackend.fromFenOrPieces(landedPieces),
+                    ),
+                ),
+            ),
+            preBoardFen = preFen,
+            region = region,
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            config = ChessConfig(
+                gestureStyle = GestureStyle.TAP_TAP,
+                jitterMs = 0,
+                pixelJitter = 0,
+                promotionProfile = PromotionProfile.AUTO,
+            ),
+            profileOverride = PromotionProfile.AUTO,
+        )
+
+        assertEquals(MoveDispatchStatus.LANDED_OR_CLICKED, res.status)
+        assertEquals(3, dispatched.size)
+        // 3rd tap must land dead-center on c8 (col 2 = 250, row 0 = 50), NOT center-board c5/c4
+        assertEquals(250f, dispatched[2].startX, 1f)
+        assertEquals(50f, dispatched[2].startY, 1f)
+        assertEquals(GestureExecutor.PROMO_TAP_DURATION_MS, dispatched[2].durationMs)
+    }
 }

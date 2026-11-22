@@ -41,6 +41,10 @@ class OverlayControllerBridge(
         coordinator.setWarning(message, region)
     }
 
+    override fun notifyAutoDisarmAlert(reason: String) {
+        coordinator.notifyAutoDisarmAlert(reason)
+    }
+
     override fun flashBoardLocked(region: ScreenRect, durationMs: Long) {
         coordinator.flashBoardLocked(region, durationMs)
     }

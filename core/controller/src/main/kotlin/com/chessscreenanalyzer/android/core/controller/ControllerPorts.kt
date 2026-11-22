@@ -49,6 +49,7 @@ interface OverlayController {
 
     fun setOrientation(orientation: BoardOrientation)
     fun setWarning(message: String?, region: ScreenRect?)
+    fun notifyAutoDisarmAlert(reason: String) {}
     fun flashBoardLocked(region: ScreenRect, durationMs: Long = 1400L)
     fun clearOverlay()
     fun setOverlayVisible(visible: Boolean)

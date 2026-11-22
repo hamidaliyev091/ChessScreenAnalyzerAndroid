@@ -103,6 +103,62 @@ internal object FrameLumaSampler {
         return (preLuma - curLuma) / maxOf(1.0f, preLuma)
     }
 
+    /**
+     * Detects bright circular/square promotion picker tiles along [slotSquares] compared
+     * to the overall board luminance (effective even when `preSnapshot` is unavailable).
+     */
+    fun hasVerticalPromotionDisks(
+        buffer: ByteBuffer,
+        imgWidth: Int,
+        imgHeight: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        isBgr: Boolean,
+        boardRect: ScreenRect,
+        orientation: BoardOrientation,
+        slotSquares: List<String>,
+    ): Boolean {
+        if (slotSquares.size < 4 || imgWidth <= 0 || imgHeight <= 0 || pixelStride < 3 || !boardRect.isValid) {
+            return false
+        }
+        val src = if (buffer.position() != 0) buffer.slice() else buffer
+        val minNeeded = (imgHeight - 1) * rowStride + (imgWidth - 1) * pixelStride + 3
+        if (src.remaining() < minNeeded) return false
+
+        val rOff = if (isBgr) 2 else 0
+        val gOff = 1
+        val bOff = if (isBgr) 0 else 2
+        val boardMean = computeBoardMeanLuma(src, imgWidth, imgHeight, rowStride, pixelStride, rOff, gOff, bOff, boardRect)
+
+        var brightSlots = 0
+        for (sq in slotSquares.take(4)) {
+            val vec = sampleSquareRgbVector(
+                src = src,
+                imgWidth = imgWidth,
+                imgHeight = imgHeight,
+                rowStride = rowStride,
+                pixelStride = pixelStride,
+                rOff = rOff,
+                gOff = gOff,
+                bOff = bOff,
+                sqBounds = boardRect.squareBounds(sq, orientation),
+            )
+            var sumL = 0f
+            val nPx = vec.size / 3
+            for (i in 0 until nPx) {
+                val r = vec[i * 3]
+                val g = vec[i * 3 + 1]
+                val b = vec[i * 3 + 2]
+                sumL += (77 * r + 150 * g + 29 * b) / 256f
+            }
+            val slotMean = if (nPx > 0) sumL / nPx else 0f
+            if (slotMean - boardMean >= 28f) {
+                brightSlots++
+            }
+        }
+        return brightSlots >= 3
+    }
+
     private fun computeBoardMeanLuma(
         src: ByteBuffer,
         imgWidth: Int,

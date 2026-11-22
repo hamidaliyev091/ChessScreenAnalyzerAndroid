@@ -76,17 +76,19 @@ object SobelBoardSnapper {
         val sy1 = min(imgHeight, fy + fh + pad)
         val swC = sx1 - sx0
         val shC = sy1 - sy0
-        val touchesHorizontalEdges = fx <= 4 && (fx + fw) >= imgWidth - 4
+        val edgeTol = max(8, (imgWidth * 0.045f).toInt())
+        val touchesHorizontalEdges = fx <= edgeTol && (fx + fw) >= imgWidth - edgeTol
 
-        if (touchesHorizontalEdges && imgWidth <= imgHeight && imgWidth >= effMin && shC >= imgWidth) {
-            val side = imgWidth
+        if (touchesHorizontalEdges && imgWidth <= imgHeight && fw >= effMin && shC >= fw) {
+            val side = fw.coerceAtMost(imgWidth)
             val pitch = side / 8.0
             val grayS = extractGrayCrop(rgba, rowStride, pixelStride, sx0, sy0, swC, shC, sourceIsBgr)
             val (_, syProf) = computeSobelAxisProfiles(grayS, swC, shC)
             val bestStart = combPeakStarts(syProf, pitch, topK = 1).firstOrNull()
             val rawTop = if (bestStart != null) sy0 + bestStart else fy + (fh - side) / 2
+            val snappedLeft = fx.coerceIn(0, max(0, imgWidth - side))
             val snappedTop = rawTop.coerceIn(0, max(0, imgHeight - side))
-            return clampToImage(ScreenRect(0, snappedTop, side, side), imgWidth, imgHeight)
+            return clampToImage(ScreenRect(snappedLeft, snappedTop, side, side), imgWidth, imgHeight)
         }
 
         if (min(swC, shC) >= 64) {

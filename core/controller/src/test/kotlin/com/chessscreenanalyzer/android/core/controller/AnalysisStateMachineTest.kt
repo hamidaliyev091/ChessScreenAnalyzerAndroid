@@ -1465,4 +1465,54 @@ class AnalysisStateMachineTest {
         assertEquals(MachineState.IDLE, sm.state.value)
         assertTrue(dispatcher.executedMoves.isEmpty())
     }
+
+    @Test
+    fun `unresolved promotion with sawFen retries only promotion slot without re-clicking fromSq`() = runTest {
+        val prePromo = "8/2P1k3/8/8/8/8/8/4K3 w - - 0 1"
+        val postPromo = "2Q5/4k3/8/8/8/8/8/4K3 b - - 0 1"
+        val tracker = ScriptedTracker().apply {
+            enqueueFen(prePromo, prePromo, prePromo, prePromo, prePromo, prePromo, postPromo)
+        }
+        val dispatcher = FakeMoveDispatcher()
+        val engine = FakeEnginePort(bestMove = "c7c8q")
+        val sm = AnalysisStateMachine(
+            frameSource = FakeFrameSource(persistentFallback = solidRgbaFrame()),
+            moveDispatcher = dispatcher,
+            enginePort = engine,
+            trackerPort = tracker,
+            initialConfig = ChessConfig(
+                mode = AppMode.AUTOCLICK,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                stabilityFrames = 1,
+                delaySeconds = 0f,
+            ),
+            initialRegion = TEST_REGION,
+            gateIdleOnFrameChange = false,
+            verifyTimeoutMs = 50L,
+            verifyPollIntervalMs = 20L,
+            verifyInitialSettleMs = 0L,
+            monotonicNowMs = { testScheduler.currentTime },
+            ioDispatcher = coroutineContext[kotlin.coroutines.ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher,
+        )
+
+        sm.stepOnce() // INIT -> CALIBRATE
+        sm.stepOnce() // CALIBRATE -> DETECTED_MOVE
+        sm.setAutoclickArmed(true)
+        sm.processPendingCommands()
+        sm.stepOnce() // DETECTED_MOVE -> ANALYZING
+        sm.stepOnce() // ANALYZING -> CLICKING
+        sm.stepOnce() // CLICKING (primary c7c8q) -> VERIFYING
+        assertEquals(1, dispatcher.executedMoves.size)
+
+        // VERIFYING sees prePromo (sawFen = true, picker still open) -> must retry slot only!
+        sm.stepOnce() // VERIFYING -> CLICKING (slot retry)
+        assertEquals(MachineState.CLICKING, sm.state.value)
+
+        sm.stepOnce() // CLICKING (slot-only retry) -> VERIFYING
+        assertEquals("fromSq->toSq must NOT be re-clicked", 1, dispatcher.executedMoves.size)
+        assertEquals(listOf("c8" to 'q'), dispatcher.slotClicks)
+
+        sm.stepOnce() // VERIFYING sees postPromo -> IDLE
+        assertEquals(MachineState.IDLE, sm.state.value)
+    }
 }

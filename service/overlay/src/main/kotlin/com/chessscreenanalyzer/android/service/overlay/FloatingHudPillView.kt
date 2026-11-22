@@ -64,6 +64,8 @@ class FloatingHudPillView(
     private var currentOrientation: BoardOrientation = BoardOrientation.AUTO
     private var currentEvalText: String = "0.0"
     private var currentDotColor: Int = COLOR_EMERALD
+    private var disarmAlertActive: Boolean = false
+    private var disarmAlertText: String? = null
 
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private val maxGestureExclPx = OverlayWindowManager.dpToPx(context, MAX_GESTURE_EXCLUSION_DP)
@@ -213,6 +215,10 @@ class FloatingHudPillView(
         currentEvalText = formatCompactEval(evalText, paused, state)
         currentPaused = paused
         currentArmed = armed
+        if (armed) {
+            disarmAlertActive = false
+            disarmAlertText = null
+        }
         currentOrientation = orientation
         val regionChanged = boardRegion != lockedBoardRegion
         lockedBoardRegion = boardRegion
@@ -220,6 +226,16 @@ class FloatingHudPillView(
         if (regionChanged) {
             repositionOutsideBoardIfNeeded()
         }
+    }
+
+    fun showDisarmAlert(reason: String) {
+        disarmAlertActive = true
+        disarmAlertText = when {
+            reason.contains("promo", ignoreCase = true) -> "⚠ Promo failed"
+            reason.contains("verify", ignoreCase = true) -> "⚠ Verify failed"
+            else -> "⚠ PAUSED"
+        }
+        refreshVisuals()
     }
 
     fun setExpanded(expanded: Boolean) {
@@ -327,8 +343,10 @@ class FloatingHudPillView(
     }
 
     private fun refreshVisuals() {
-        evalLabel.text = currentEvalText
+        evalLabel.text = if (disarmAlertActive) (disarmAlertText ?: "⚠ PAUSED") else currentEvalText
+        evalLabel.setTextColor(if (disarmAlertActive) COLOR_AMBER else COLOR_TEXT_PRIMARY)
         val dotColor = when {
+            disarmAlertActive -> COLOR_AMBER
             currentArmed -> COLOR_CRIMSON
             currentPaused || currentState == MachineState.PAUSED -> COLOR_MUTED
             currentState == MachineState.CALIBRATE || currentState == MachineState.REGION_SELECT -> COLOR_AMBER
@@ -337,7 +355,14 @@ class FloatingHudPillView(
         }
         currentDotColor = dotColor
         statusDotDrawable.setColor(dotColor)
-        pillBg.setStroke(dp(1f), if (currentArmed) COLOR_CRIMSON else COLOR_BORDER)
+        pillBg.setStroke(
+            dp(1.5f),
+            when {
+                disarmAlertActive -> COLOR_AMBER
+                currentArmed -> COLOR_CRIMSON
+                else -> COLOR_BORDER
+            },
+        )
 
         startPauseBtn.text = if (currentPaused) "Start" else "Pause"
         startPauseBtn.setTextColor(if (currentPaused) COLOR_EMERALD else COLOR_TEXT_PRIMARY)

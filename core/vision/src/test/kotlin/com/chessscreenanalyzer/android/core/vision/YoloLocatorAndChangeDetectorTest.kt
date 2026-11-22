@@ -269,4 +269,42 @@ class YoloLocatorAndChangeDetectorTest {
         assertTrue("Locator rect right must stay <= 1440, got ${det.right}", det.right <= imgW)
         assertTrue("Locator IoU >= 0.96, got ${SobelBoardSnapper.boxIoU(det, trueBoard)}", SobelBoardSnapper.boxIoU(det, trueBoard) >= 0.96f)
     }
+
+    @Test
+    fun `CheckerboardFallbackLocator detects untimed Chesscom green cream 1440x3168 board when YOLO returns empty`() {
+        val imgW = 1440
+        val imgH = 3168
+        val trueBoard = ScreenRect(0, 720, 1440, 1440)
+        val rgba = ByteBuffer.allocateDirect(imgW * imgH * 4)
+
+        // Dark Chess.com UI background (#312E2B) + Chess.com green (#769656) / cream (#EEEED2) board
+        for (y in 0 until imgH) {
+            for (x in 0 until imgW) {
+                val off = (y * imgW + x) * 4
+                if (y in trueBoard.top until trueBoard.bottom) {
+                    val r = ((y - trueBoard.top) * 8) / trueBoard.height
+                    val c = (x * 8) / trueBoard.width
+                    val light = (r + c) % 2 == 0
+                    rgba.put(off, (if (light) 238 else 118).toByte())
+                    rgba.put(off + 1, (if (light) 238 else 150).toByte())
+                    rgba.put(off + 2, (if (light) 210 else 86).toByte())
+                } else {
+                    rgba.put(off, 49.toByte())
+                    rgba.put(off + 1, 46.toByte())
+                    rgba.put(off + 2, 43.toByte())
+                }
+                rgba.put(off + 3, 255.toByte())
+            }
+        }
+        rgba.rewind()
+
+        // YOLO returns 0 candidates -> YoloBoardLocator falls back to CheckerboardFallbackLocator
+        val locator = YoloBoardLocator(FakeYoloBackend(emptyList()))
+        val result = locator.locateBoard(rgba, imgW, imgH, imgW * 4, 4)
+        assertNotNull("Fallback locator must detect Chess.com green/cream board", result)
+        assertEquals("GridFallback", result!!.provider)
+        val iou = SobelBoardSnapper.boxIoU(result.rect, trueBoard)
+        assertTrue("Expected fallback IoU >= 0.96, got $iou (${result.rect})", iou >= 0.96f)
+        assertTrue(locator.lastDiagnosticMessage.contains("FallbackGrid="))
+    }
 }
