@@ -1,0 +1,26 @@
+# Gradle / Build / Local
+.gradle/
+build/
+**/build/
+local.properties
+.idea/
+*.iml
+*.apk
+*.aab
+*.ap_
+.cxx/
+
+# Large binaries & weights (reproduced via scripts/ + SHA-256 manifests)
+app/src/full/assets/models/*.onnx
+*.onnx
+*.nnue
+**/jniLibs/**/libstockfish.so
+**/jniLibs/**/libsf_reap_wrapper.so
+
+# Logs & local captures
+logs/
+captures/
+*.log
+*.png
+!app/src/*/res/**/*.png
+!**/src/test/resources/**
