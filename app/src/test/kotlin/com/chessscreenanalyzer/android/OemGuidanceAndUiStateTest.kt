@@ -44,6 +44,13 @@ class OemGuidanceAndUiStateTest {
         val colorOs = OemGuidanceProvider.guidanceFor(OemFamily.COLOR_OS)
         assertTrue(colorOs.restrictedSettingsTip.contains("Overlay Mode works 100% without Accessibility"))
         assertTrue(colorOs.overlayAndGestureTip.contains("Entire screen"))
+
+        val samsung = OemGuidanceProvider.guidanceFor(OemFamily.SAMSUNG)
+        assertTrue(samsung.restrictedSettingsTip.contains("Auto Blocker"))
+        assertTrue(samsung.restrictedSettingsTip.contains("Allow restricted settings"))
+        assertTrue(samsung.restrictedSettingsTip.contains("adb install"))
+        assertTrue(samsung.batteryOptimizationTip.contains("Unrestricted"))
+        assertTrue(samsung.overlayAndGestureTip.contains("Entire screen"))
     }
 
     @Test

@@ -63,6 +63,7 @@ object OverlayWindowManager {
     fun createBoardOverlayParams(
         bounds: ScreenRect,
         flagSecure: Boolean,
+        context: android.content.Context? = null,
     ): WindowManager.LayoutParams {
         var flags = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -83,6 +84,11 @@ object OverlayWindowManager {
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             title = "ChessBoardOverlay"
+            alpha = if (context != null) {
+                OverlayTouchSafety.safePassthroughAlpha(context)
+            } else {
+                OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA
+            }
             applyCutoutAndZeroInsets(this)
         }
     }
@@ -140,6 +146,7 @@ object OverlayWindowManager {
         rect: ScreenRect,
         flagSecure: Boolean,
         touchable: Boolean = false,
+        context: android.content.Context? = null,
     ): WindowManager.LayoutParams {
         var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -162,6 +169,13 @@ object OverlayWindowManager {
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             title = if (flagSecure) "ChessSecureProbe" else "ChessBackdropProbe"
+            if (!touchable) {
+                alpha = if (context != null) {
+                    OverlayTouchSafety.safePassthroughAlpha(context)
+                } else {
+                    OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA
+                }
+            }
             applyCutoutAndZeroInsets(this)
         }
     }
@@ -182,9 +196,20 @@ object OverlayWindowManager {
         view: View,
         params: WindowManager.LayoutParams,
         secure: Boolean,
+        context: android.content.Context? = null,
     ) {
         val currentSecure = (params.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
-        if (currentSecure == secure) return
+        val alphaChanged = if (context != null) {
+            OverlayTouchSafety.enforceIfPassthrough(context, params)
+        } else if ((params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0 &&
+            params.alpha > OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA
+        ) {
+            params.alpha = OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA
+            true
+        } else {
+            false
+        }
+        if (currentSecure == secure && !alphaChanged) return
         params.flags = if (secure) {
             params.flags or WindowManager.LayoutParams.FLAG_SECURE
         } else {

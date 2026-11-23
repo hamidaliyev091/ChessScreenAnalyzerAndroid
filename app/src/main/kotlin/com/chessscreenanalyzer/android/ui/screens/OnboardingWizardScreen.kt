@@ -197,6 +197,12 @@ fun OnboardingWizardScreen(
                 onAction = actions.onOpenAccessibilitySettings,
             )
 
+            if (state.oemGuidance.family == OemFamily.SAMSUNG ||
+                state.previewOemFamily == OemFamily.SAMSUNG
+            ) {
+                SamsungOneUiSetupCard()
+            }
+
             ColorOsAccessibilitySurvivalCard()
 
             WizardStepCard(
@@ -454,6 +460,58 @@ private fun ColorOsAccessibilitySurvivalCard() {
             )
             Text(
                 text = "• Always close the app using in-app Stop & Exit or HUD ✕ — avoid Android Force Stop, which resets Accessibility permissions.",
+                style = MaterialTheme.typography.bodySmall,
+                color = c.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SamsungOneUiSetupCard() {
+    val c = AppTheme.colors
+    HairlineGroupCard {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Samsung One UI Restricted Settings & ADB",
+                style = MaterialTheme.typography.titleMedium,
+                fontSize = 14.sp,
+                color = c.onBackground,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+            )
+            StatusPillBadge(
+                text = "One UI",
+                tone = PillTone.WARNING,
+                showDot = false,
+            )
+        }
+        HairlineDivider()
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "• Before sideloading an APK on Samsung One UI, disable Settings → Security and privacy → Auto Blocker (or install via adb install).",
+                style = MaterialTheme.typography.bodySmall,
+                color = c.onSurfaceVariant,
+            )
+            Text(
+                text = "• If Accessibility → Installed apps is greyed out (Restricted Settings), open App Info → ⋮ (top right) → Allow restricted settings first, or reinstall cleanly via adb install.",
+                style = MaterialTheme.typography.bodySmall,
+                color = c.onSurfaceVariant,
+            )
+            Text(
+                text = "• Set App Info → Battery → Unrestricted and keep updates in-place (adb install -r, never Force Stop or uninstall) so Accessibility stays active.",
                 style = MaterialTheme.typography.bodySmall,
                 color = c.onSurfaceVariant,
             )

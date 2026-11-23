@@ -52,6 +52,9 @@ class OverlayCoordinator(
     private var temporarilyHidden: Boolean = false
 
     @Volatile
+    private var flagSecureProbeRunning: Boolean = false
+
+    @Volatile
     private var displayBounds: ScreenRect = OverlayWindowManager.physicalDisplayBounds(context)
 
     private var boardOverlayView: BoardOverlayView? = null
@@ -93,6 +96,8 @@ class OverlayCoordinator(
     fun getCurrentRenderState(): OverlayRenderState = renderState
 
     fun getBoardOverlayViewForTest(): BoardOverlayView? = boardOverlayView
+
+    fun getBoardOverlayLayoutParamsForTest(): WindowManager.LayoutParams? = boardOverlayParams
 
     fun getHudPillViewForTest(): FloatingHudPillView? = hudPillView
 
@@ -320,29 +325,64 @@ class OverlayCoordinator(
         activitySwatchRect: ScreenRect? = null,
         acquireSample: suspend (probeCenterX: Int, probeCenterY: Int) -> FlagSecurePixelSample?,
     ): FlagSecureMode {
-        val result = FlagSecureProbeOverlay.runProbe(
-            context = context,
-            windowManager = windowManager,
-            displayBounds = displayBounds,
-            activitySwatchRect = activitySwatchRect,
-            acquireSample = acquireSample,
-        )
-        _flagSecureMode.value = result
-        val useSecure = result == FlagSecureMode.PASS_THROUGH
         withContext(Dispatchers.Main) {
+            flagSecureProbeRunning = true
             boardOverlayView?.let { bv ->
-                boardOverlayParams?.let { lp ->
-                    OverlayWindowManager.updateFlagSecure(windowManager, bv, lp, useSecure)
-                }
-                bv.updateSecureFlag(useSecure)
-            }
-            hudPillView?.let { hv ->
-                hudPillParams?.let { lp ->
-                    OverlayWindowManager.updateFlagSecure(windowManager, hv, lp, useSecure)
+                if (bv.isAttachedToWindow) {
+                    runCatching { windowManager.removeViewImmediate(bv) }
                 }
             }
         }
-        return result
+        return try {
+            val result = FlagSecureProbeOverlay.runProbe(
+                context = context,
+                windowManager = windowManager,
+                displayBounds = displayBounds,
+                activitySwatchRect = activitySwatchRect,
+                acquireSample = acquireSample,
+            )
+            _flagSecureMode.value = result
+            val useSecure = result == FlagSecureMode.PASS_THROUGH
+            withContext(Dispatchers.Main) {
+                flagSecureProbeRunning = false
+                if (renderState.hasActiveGraphics && canDrawOverlays()) {
+                    ensureBoardOverlayAttached()
+                }
+                boardOverlayView?.let { bv ->
+                    boardOverlayParams?.let { lp ->
+                        OverlayWindowManager.updateFlagSecure(
+                            windowManager = windowManager,
+                            view = bv,
+                            params = lp,
+                            secure = useSecure,
+                            context = context,
+                        )
+                    }
+                    bv.updateSecureFlag(useSecure)
+                }
+                hudPillView?.let { hv ->
+                    hudPillParams?.let { lp ->
+                        OverlayWindowManager.updateFlagSecure(
+                            windowManager = windowManager,
+                            view = hv,
+                            params = lp,
+                            secure = useSecure,
+                            context = context,
+                        )
+                    }
+                }
+            }
+            result
+        } finally {
+            if (flagSecureProbeRunning) {
+                withContext(Dispatchers.Main + kotlinx.coroutines.NonCancellable) {
+                    flagSecureProbeRunning = false
+                    if (renderState.hasActiveGraphics && canDrawOverlays()) {
+                        ensureBoardOverlayAttached()
+                    }
+                }
+            }
+        }
     }
 
     fun setFlagSecureModeForTest(mode: FlagSecureMode) {
@@ -490,6 +530,7 @@ class OverlayCoordinator(
                     lp.y = resolved.top
                     lp.width = resolved.width
                     lp.height = resolved.height
+                    OverlayTouchSafety.enforceIfPassthrough(context, lp)
                     if (bv.isAttachedToWindow) {
                         runCatching { windowManager.updateViewLayout(bv, lp) }
                     }
@@ -543,6 +584,10 @@ class OverlayCoordinator(
                 return@runOnMain
             }
             if (!canDrawOverlays()) return@runOnMain
+            if (flagSecureProbeRunning) {
+                boardOverlayView?.updateState(next)
+                return@runOnMain
+            }
             ensureBoardOverlayAttached()
             boardOverlayView?.updateState(next)
         }
@@ -550,12 +595,25 @@ class OverlayCoordinator(
 
     private fun ensureBoardOverlayAttached() {
         val existing = boardOverlayView
-        if (existing != null && existing.isAttachedToWindow) return
+        if (existing != null && existing.isAttachedToWindow) {
+            boardOverlayParams?.let { lp ->
+                if (OverlayTouchSafety.enforceIfPassthrough(context, lp)) {
+                    runCatching { windowManager.updateViewLayout(existing, lp) }
+                }
+            }
+            return
+        }
         val bounds = OverlayWindowManager.physicalDisplayBounds(context)
         displayBounds = bounds
         val useSecure = _flagSecureMode.value == FlagSecureMode.PASS_THROUGH
-        val lp = OverlayWindowManager.createBoardOverlayParams(bounds, flagSecure = useSecure)
+        val lp = OverlayWindowManager.createBoardOverlayParams(
+            bounds = bounds,
+            flagSecure = useSecure,
+            context = context,
+        )
+        OverlayTouchSafety.enforceIfPassthrough(context, lp)
         val view = existing ?: BoardOverlayView(context, bounds, initialSecure = useSecure)
+        view.updateDisplayBounds(bounds)
         boardOverlayView = view
         boardOverlayParams = lp
         if (!view.isAttachedToWindow) {

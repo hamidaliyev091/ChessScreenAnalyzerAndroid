@@ -55,11 +55,11 @@ object OemGuidanceProvider {
             batteryOptimizationTip =
                 "Open App Info -> Battery -> Unrestricted, and ensure this app is excluded from Sleeping / Deep Sleeping Apps in Device Care.",
             backgroundResilienceTip =
-                "One UI may pause background engines after screen lock; locking the card in Recents keeps sessions steady across app switches.",
+                "One UI may pause background engines after screen lock; locking the card in Recents and updating in-place without Force Stop keeps sessions and Accessibility intact.",
             restrictedSettingsTip =
-                "If Autoclick Accessibility is greyed out after sideloading, open App Info -> ⋮ (top right) -> Allow restricted settings, or install with a session installer.",
+                "Overlay Mode works 100% without Accessibility. If Autoclick Accessibility is greyed out after sideloading on One UI (Android 13-16), turn off Settings -> Security and privacy -> Auto Blocker (or install via adb install), then open App Info -> ⋮ (top right) -> Allow restricted settings.",
             overlayAndGestureTip =
-                "If Samsung Edge Panels overlap the floating HUD pill, drag the pill to the opposite border or top margin; Tap-Tap mode avoids side edge gestures.",
+                "Tap Start Entire screen capture (never Single app). If Samsung Edge Panels overlap the HUD pill, drag it to the opposite border or top margin; Tap-Tap mode avoids side edge gestures.",
         )
 
         OemFamily.XIAOMI -> OemGuidanceSpec(

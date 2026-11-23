@@ -78,6 +78,7 @@ object FlagSecureProbeOverlay {
                     val bgParams = OverlayWindowManager.createProbeParams(
                         rect = probeRect,
                         flagSecure = false,
+                        context = context,
                     )
                     windowManager.addView(bg, bgParams)
                     backdropView = bg
@@ -87,6 +88,7 @@ object FlagSecureProbeOverlay {
                 val fgParams = OverlayWindowManager.createProbeParams(
                     rect = probeRect,
                     flagSecure = true,
+                    context = context,
                 )
                 windowManager.addView(fg, fgParams)
                 probeView = fg

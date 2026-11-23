@@ -425,4 +425,152 @@ class OverlayCoordinatorAndHudTest {
         coordinator.destroy()
         Shadows.shadowOf(Looper.getMainLooper()).idle()
     }
+
+    @Test
+    fun `OverlayTouchSafety clamps passthrough alpha below system threshold and handles edge inputs`() {
+        assertEquals(0.78f, OverlayTouchSafety.clampPassthroughAlpha(0.80f), 0.0001f)
+        assertEquals(0.48f, OverlayTouchSafety.clampPassthroughAlpha(0.50f), 0.0001f)
+        assertEquals(0.78f, OverlayTouchSafety.clampPassthroughAlpha(1.00f), 0.0001f)
+        assertEquals(
+            0.78f,
+            OverlayTouchSafety.clampPassthroughAlpha(0.80f, requestedAlpha = 0.99f),
+            0.0001f,
+        )
+        assertEquals(
+            0.45f,
+            OverlayTouchSafety.clampPassthroughAlpha(0.80f, requestedAlpha = 0.45f),
+            0.0001f,
+        )
+        assertEquals(
+            0.78f,
+            OverlayTouchSafety.clampPassthroughAlpha(Float.NaN, Float.NaN),
+            0.0001f,
+        )
+
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val safeAlpha = OverlayTouchSafety.safePassthroughAlpha(context)
+        assertTrue(safeAlpha in OverlayTouchSafety.MIN_PASSTHROUGH_ALPHA..OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA)
+    }
+
+    @Test
+    fun `passthrough overlay params enforce FLAG_NOT_TOUCHABLE and safe alpha while HUD pill remains touchable`() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val boardParams = OverlayWindowManager.createBoardOverlayParams(
+            bounds = ScreenRect(0, 0, 1080, 2400),
+            flagSecure = false,
+            context = context,
+        )
+        assertTrue((boardParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0)
+        assertEquals(PixelFormat.TRANSLUCENT, boardParams.format)
+        assertTrue(boardParams.alpha <= OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA + 0.0001f)
+        assertTrue(boardParams.alpha < OverlayTouchSafety.DEFAULT_MAX_OPACITY)
+
+        val probePassthrough = OverlayWindowManager.createProbeParams(
+            rect = ScreenRect(0, 0, 64, 64),
+            flagSecure = true,
+            touchable = false,
+            context = context,
+        )
+        assertTrue((probePassthrough.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0)
+        assertTrue(probePassthrough.alpha <= OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA + 0.0001f)
+
+        val probeTouchable = OverlayWindowManager.createProbeParams(
+            rect = ScreenRect(0, 0, 64, 64),
+            flagSecure = true,
+            touchable = true,
+            context = context,
+        )
+        assertEquals(0, probeTouchable.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+
+        val hudParams = OverlayWindowManager.createHudPillParams(16, 84, flagSecure = false)
+        assertEquals(0, hudParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+        assertEquals(WindowManager.LayoutParams.WRAP_CONTENT, hudParams.width)
+        assertEquals(WindowManager.LayoutParams.WRAP_CONTENT, hudParams.height)
+    }
+
+    @Test
+    fun `OverlayCoordinator preserves touch-safe alpha on attach, bounds change, and probe isolation`() {
+        org.robolectric.shadows.ShadowSettings.setCanDrawOverlays(true)
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val coordinator = OverlayCoordinator(
+            context = context,
+            windowManager = windowManager,
+            canDrawOverlaysProvider = { true },
+        )
+
+        val board = ScreenRect(40, 300, 1000, 1000)
+        coordinator.showBestMove("e2", "e4", board, null, BoardOrientation.WHITE_BOTTOM)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        val initialView = coordinator.getBoardOverlayViewForTest()
+        val initialLp = coordinator.getBoardOverlayLayoutParamsForTest()
+        assertNotNull(initialView)
+        assertNotNull(initialLp)
+        assertTrue(initialLp!!.alpha <= OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA + 0.0001f)
+        assertTrue((initialLp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0)
+
+        // Mutate alpha above limit and verify bounds update re-clamps it
+        initialLp.alpha = 1.0f
+        coordinator.onDisplayBoundsChanged(ScreenRect(0, 0, 1440, 3120))
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(initialLp.alpha <= OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA + 0.0001f)
+        assertEquals(1440, initialLp.width)
+
+        // Verify updateFlagSecure also re-enforces passthrough alpha
+        initialLp.alpha = 1.0f
+        OverlayWindowManager.updateFlagSecure(
+            windowManager = windowManager,
+            view = initialView!!,
+            params = initialLp,
+            secure = false,
+            context = context,
+        )
+        assertTrue(initialLp.alpha <= OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA + 0.0001f)
+
+        // Verify runFlagSecureProbe detaches BoardOverlayView while running and re-attaches afterward
+        val sampleEntered = java.util.concurrent.CountDownLatch(1)
+        val allowSampleContinue = java.util.concurrent.CountDownLatch(1)
+        val probeDone = java.util.concurrent.CountDownLatch(1)
+        var attachedDuringProbe: Boolean? = null
+        var probeResult: FlagSecureMode? = null
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scope.launch {
+            probeResult = coordinator.runFlagSecureProbe { _, _ ->
+                sampleEntered.countDown()
+                allowSampleContinue.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                FlagSecurePixelSample(red = 16, green = 185, blue = 129)
+            }
+            probeDone.countDown()
+        }
+
+        val deadline1 = System.currentTimeMillis() + 5000L
+        while (sampleEntered.count > 0 && System.currentTimeMillis() < deadline1) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(5)
+        }
+        assertEquals(0L, sampleEntered.count)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        attachedDuringProbe = coordinator.getBoardOverlayViewForTest()?.isAttachedToWindow
+        assertFalse("BoardOverlayView must detach during FlagSecure probe", attachedDuringProbe == true)
+
+        allowSampleContinue.countDown()
+        val deadline2 = System.currentTimeMillis() + 5000L
+        while (probeDone.count > 0 && System.currentTimeMillis() < deadline2) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(5)
+        }
+        assertEquals(0L, probeDone.count)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        scope.cancel()
+
+        assertEquals(FlagSecureMode.PASS_THROUGH, probeResult)
+        val afterLp = coordinator.getBoardOverlayLayoutParamsForTest()
+        assertNotNull(afterLp)
+        assertTrue(afterLp!!.alpha <= OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA + 0.0001f)
+        assertTrue((afterLp.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0)
+
+        coordinator.destroy()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
 }
