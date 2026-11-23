@@ -69,6 +69,9 @@ class AppContainer(context: Context) {
         sentinelClearedCheck = { sx, sy ->
             isSentinelCleared(sx, sy)
         },
+        trustedWindowManagerProvider = {
+            AccessibilityBridge.activeOverlayWindowManager()
+        },
     )
 
     lateinit var stateMachine: AnalysisStateMachine
@@ -278,6 +281,12 @@ class AppContainer(context: Context) {
         appScope.launch {
             AccessibilityBridge.foregroundPackage.collect { pkg ->
                 stateMachine.onForegroundPackageChanged(pkg)
+            }
+        }
+
+        appScope.launch {
+            AccessibilityBridge.isConnected.collect {
+                overlayCoordinator.onTrustedOverlayAvailabilityChanged()
             }
         }
 

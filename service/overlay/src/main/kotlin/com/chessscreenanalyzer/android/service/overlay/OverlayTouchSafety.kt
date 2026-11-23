@@ -65,6 +65,9 @@ object OverlayTouchSafety {
         params: WindowManager.LayoutParams,
         requestedAlpha: Float = DEFAULT_PASSTHROUGH_ALPHA,
     ): Boolean {
+        if (params.type == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) {
+            return false
+        }
         val isPassthrough = (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
         if (!isPassthrough) return false
         val safeAlpha = safePassthroughAlpha(context, requestedAlpha)

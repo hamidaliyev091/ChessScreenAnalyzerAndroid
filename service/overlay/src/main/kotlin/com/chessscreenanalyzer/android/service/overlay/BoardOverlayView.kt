@@ -4,21 +4,16 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.PixelFormat
-import android.graphics.PorterDuff
-import android.view.SurfaceHolder
+import android.os.Looper
 import android.view.SurfaceView
-import android.view.View
-import android.view.ViewGroup
 import android.widget.FrameLayout
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import java.util.concurrent.Executor
 
 /**
- * Hardware-accelerated non-touchable full-screen board overlay backed by a translucent
- * `SurfaceView` so API 31+ `SurfaceControl.Transaction.setVisibility(..., false)` +
- * `addTransactionCommittedListener` achieves atomic zero-strobing capture hiding.
+ * Single-layer hardware-accelerated non-touchable board overlay that draws directly in [onDraw]
+ * inside `FLAG_HARDWARE_ACCELERATED` windows (eliminating secondary `SurfaceView` BLAST layers so
+ * Android `InputDispatcher` never double-counts pass-through window opacity).
  */
 @SuppressLint("ViewConstructor")
 class BoardOverlayView(
@@ -33,41 +28,18 @@ class BoardOverlayView(
     var renderState: OverlayRenderState = OverlayRenderState()
         private set
 
-    var isSurfaceReady: Boolean = false
-        private set
-
     var lastOriginOffset: Pair<Int, Int> = 0 to 0
         private set
 
     private var currentSecure: Boolean = initialSecure
-    private var surfaceView: SurfaceView? = null
-    private val softwareFallbackView: View
 
     init {
-        setWillNotDraw(true)
+        setWillNotDraw(false)
         clipChildren = false
         clipToPadding = false
-
-        softwareFallbackView = object : View(context) {
-            override fun onDraw(canvas: Canvas) {
-                super.onDraw(canvas)
-                if (!isSurfaceReady) {
-                    val (dx, dy) = computeEffectiveOffset()
-                    OverlayCanvasRenderer.draw(canvas, renderState, displayBounds, dx, dy)
-                }
-            }
-        }.apply {
-            setWillNotDraw(false)
-        }
-        addView(
-            softwareFallbackView,
-            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
-        )
-
-        installSurfaceView(initialSecure)
     }
 
-    fun getActiveSurfaceView(): SurfaceView? = surfaceView
+    fun getActiveSurfaceView(): SurfaceView? = null
 
     fun updateDisplayBounds(bounds: ScreenRect) {
         displayBounds = bounds
@@ -80,17 +52,14 @@ class BoardOverlayView(
     }
 
     fun updateSecureFlag(secure: Boolean) {
-        if (currentSecure == secure) return
         currentSecure = secure
-        // Re-create SurfaceView so SurfaceControl adopts the updated secure attribute reliably.
-        installSurfaceView(secure)
     }
 
     fun setSurfaceHidden(hidden: Boolean, onCommitted: () -> Unit) {
         val exec: Executor = context.mainExecutor
         OverlayWindowManager.setOverlaySurfaceVisibility(
             hostView = this,
-            surfaceView = surfaceView,
+            surfaceView = null,
             visible = !hidden,
             mainExecutor = exec,
             onCommitted = onCommitted,
@@ -98,27 +67,17 @@ class BoardOverlayView(
     }
 
     fun renderNow() {
-        val sv = surfaceView
-        if (sv != null && isSurfaceReady) {
-            val holder = sv.holder
-            var canvas: Canvas? = null
-            try {
-                canvas = holder.lockHardwareCanvas()
-                if (canvas != null) {
-                    canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-                    val (dx, dy) = computeEffectiveOffset()
-                    OverlayCanvasRenderer.draw(canvas, renderState, displayBounds, dx, dy)
-                }
-            } catch (_: Throwable) {
-                // Surface might be tearing down during rotation/detach
-            } finally {
-                if (canvas != null) {
-                    runCatching { holder.unlockCanvasAndPost(canvas) }
-                }
-            }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            invalidate()
         } else {
-            softwareFallbackView.invalidate()
+            postInvalidate()
         }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val (dx, dy) = computeEffectiveOffset()
+        OverlayCanvasRenderer.draw(canvas, renderState, displayBounds, dx, dy)
     }
 
     /** Software rasterization helper for deterministic unit-test rendering verification. */
@@ -135,34 +94,5 @@ class BoardOverlayView(
         val offset = OverlayWindowManager.computeLocationOffset(this)
         lastOriginOffset = offset
         return offset
-    }
-
-    private fun installSurfaceView(secure: Boolean) {
-        surfaceView?.let { old ->
-            isSurfaceReady = false
-            removeView(old)
-        }
-        val sv = SurfaceView(context).apply {
-            setZOrderOnTop(true)
-            holder.setFormat(PixelFormat.TRANSLUCENT)
-            setSecure(secure)
-            holder.addCallback(object : SurfaceHolder.Callback {
-                override fun surfaceCreated(holder: SurfaceHolder) {
-                    isSurfaceReady = true
-                    renderNow()
-                }
-
-                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                    isSurfaceReady = true
-                    renderNow()
-                }
-
-                override fun surfaceDestroyed(holder: SurfaceHolder) {
-                    isSurfaceReady = false
-                }
-            })
-        }
-        surfaceView = sv
-        addView(sv, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 }

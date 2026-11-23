@@ -59,11 +59,47 @@ object OverlayWindowManager {
         return ScreenRect(0, 0, dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1))
     }
 
+    fun computeBoardOverlayWindowBounds(
+        displayBounds: ScreenRect,
+        region: ScreenRect?,
+        flashRect: ScreenRect? = null,
+    ): ScreenRect {
+        val r = region?.takeIf { it.isValid && it.width > 0 && it.height > 0 }
+        val f = flashRect?.takeIf { it.isValid && it.width > 0 && it.height > 0 }
+        val target = when {
+            r != null && f != null -> {
+                val uLeft = minOf(r.left, f.left)
+                val uTop = minOf(r.top, f.top)
+                val uRight = maxOf(r.right, f.right)
+                val uBottom = maxOf(r.bottom, f.bottom)
+                ScreenRect(uLeft, uTop, (uRight - uLeft).coerceAtLeast(1), (uBottom - uTop).coerceAtLeast(1))
+            }
+            r != null -> r
+            f != null -> f
+            else -> return displayBounds
+        }
+        val minLeft = displayBounds.left
+        val minTop = displayBounds.top
+        val maxRight = displayBounds.left + displayBounds.width.coerceAtLeast(1)
+        val maxBottom = displayBounds.top + displayBounds.height.coerceAtLeast(1)
+        val outLeft = (target.left - 64).coerceIn(minLeft, maxRight - 1)
+        val outTop = (target.top - 104).coerceIn(minTop, maxBottom - 1)
+        val outRight = (target.left + target.width + 64).coerceIn(outLeft + 1, maxRight)
+        val outBottom = (target.top + target.height + 32).coerceIn(outTop + 1, maxBottom)
+        return ScreenRect(
+            left = outLeft,
+            top = outTop,
+            width = (outRight - outLeft).coerceAtLeast(1),
+            height = (outBottom - outTop).coerceAtLeast(1),
+        )
+    }
+
     @Suppress("DEPRECATION")
     fun createBoardOverlayParams(
         bounds: ScreenRect,
         flagSecure: Boolean,
         context: android.content.Context? = null,
+        trustedAccessibilityOverlay: Boolean = false,
     ): WindowManager.LayoutParams {
         var flags = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -73,18 +109,25 @@ object OverlayWindowManager {
         if (flagSecure) {
             flags = flags or WindowManager.LayoutParams.FLAG_SECURE
         }
+        val windowType = if (trustedAccessibilityOverlay) {
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        } else {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        }
         return WindowManager.LayoutParams(
             bounds.width.coerceAtLeast(1),
             bounds.height.coerceAtLeast(1),
             bounds.left,
             bounds.top,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            windowType,
             flags,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             title = "ChessBoardOverlay"
-            alpha = if (context != null) {
+            alpha = if (trustedAccessibilityOverlay) {
+                1.0f
+            } else if (context != null) {
                 OverlayTouchSafety.safePassthroughAlpha(context)
             } else {
                 OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA
@@ -199,7 +242,9 @@ object OverlayWindowManager {
         context: android.content.Context? = null,
     ) {
         val currentSecure = (params.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
-        val alphaChanged = if (context != null) {
+        val alphaChanged = if (params.type == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) {
+            false
+        } else if (context != null) {
             OverlayTouchSafety.enforceIfPassthrough(context, params)
         } else if ((params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0 &&
             params.alpha > OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA

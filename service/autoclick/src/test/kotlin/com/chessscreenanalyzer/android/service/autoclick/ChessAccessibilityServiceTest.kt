@@ -208,6 +208,17 @@ class ChessAccessibilityServiceTest {
         )
     }
 
+    @Test
+    fun activeOverlayWindowManagerTracksServiceLifecycle() {
+        assertNull(AccessibilityBridge.activeOverlayWindowManager())
+        val controller = Robolectric.buildService(ChessAccessibilityService::class.java).create()
+        val service = controller.get()
+        AccessibilityBridge.attach(service)
+        assertTrue(AccessibilityBridge.activeOverlayWindowManager() != null)
+        controller.destroy()
+        assertNull(AccessibilityBridge.activeOverlayWindowManager())
+    }
+
     private fun windowChangedEvent(packageName: String): AccessibilityEvent =
         AccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
             this.packageName = packageName

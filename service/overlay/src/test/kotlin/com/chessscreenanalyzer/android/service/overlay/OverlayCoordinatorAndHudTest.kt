@@ -506,22 +506,28 @@ class OverlayCoordinatorAndHudTest {
         val initialView = coordinator.getBoardOverlayViewForTest()
         val initialLp = coordinator.getBoardOverlayLayoutParamsForTest()
         assertNotNull(initialView)
+        assertNull(initialView!!.getActiveSurfaceView())
+        assertEquals(0, initialView.childCount)
         assertNotNull(initialLp)
         assertTrue(initialLp!!.alpha <= OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA + 0.0001f)
         assertTrue((initialLp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0)
 
-        // Mutate alpha above limit and verify bounds update re-clamps it
+        // Mutate alpha above limit and verify bounds update re-clamps alpha and crops around board
         initialLp.alpha = 1.0f
         coordinator.onDisplayBoundsChanged(ScreenRect(0, 0, 1440, 3120))
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertTrue(initialLp.alpha <= OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA + 0.0001f)
-        assertEquals(1440, initialLp.width)
+        assertEquals(0, initialLp.x)
+        assertEquals(196, initialLp.y)
+        assertEquals(1104, initialLp.width)
+        assertEquals(1136, initialLp.height)
+        assertTrue(initialLp.width < 1440 && initialLp.height < 3120)
 
         // Verify updateFlagSecure also re-enforces passthrough alpha
         initialLp.alpha = 1.0f
         OverlayWindowManager.updateFlagSecure(
             windowManager = windowManager,
-            view = initialView!!,
+            view = initialView,
             params = initialLp,
             secure = false,
             context = context,
@@ -572,5 +578,204 @@ class OverlayCoordinatorAndHudTest {
 
         coordinator.destroy()
         Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    fun `BoardOverlayView uses single view layer without child SurfaceView and draws directly`() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val bounds = ScreenRect(0, 0, 1080, 2400)
+        val region = ScreenRect(40, 400, 800, 800)
+        val view = BoardOverlayView(context, bounds, initialSecure = false)
+        assertNull(view.getActiveSurfaceView())
+        assertEquals(0, view.childCount)
+        assertFalse(view.willNotDraw())
+
+        view.updateState(
+            OverlayRenderState(
+                region = region,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                fromSq = "e2",
+                toSq = "e4",
+                rankedMoves = listOf(RankedMoveArrow(1, "e2", "e4")),
+                overlayVisible = true,
+            ),
+        )
+        val bmp = view.renderToBitmap()
+        assertEquals(1080, bmp.width)
+        assertEquals(2400, bmp.height)
+        view.layout(0, 0, 1080, 2400)
+        view.draw(android.graphics.Canvas(bmp))
+        view.renderNow()
+    }
+
+    @Test
+    fun `OverlayCoordinator uses TYPE_ACCESSIBILITY_OVERLAY when trusted WM active and swaps cleanly on disconnect`() {
+        org.robolectric.shadows.ShadowSettings.setCanDrawOverlays(true)
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val realWm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val appWm = TrackingWindowManager(realWm)
+        val trustedWm = TrackingWindowManager(realWm)
+        var trustedAvailable = true
+
+        val coordinator = OverlayCoordinator(
+            context = context,
+            windowManager = appWm,
+            canDrawOverlaysProvider = { true },
+            trustedWindowManagerProvider = { if (trustedAvailable) trustedWm else null },
+        )
+
+        val board = ScreenRect(40, 400, 1000, 1000)
+        coordinator.showBestMove("e2", "e4", board, null, BoardOrientation.WHITE_BOTTOM)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(1, trustedWm.addCount)
+        assertEquals(0, appWm.addCount)
+        assertTrue(coordinator.isBoardOverlayTrustedForTest())
+        val trustedLp = coordinator.getBoardOverlayLayoutParamsForTest()!!
+        assertEquals(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, trustedLp.type)
+        assertEquals(1.0f, trustedLp.alpha, 0.0001f)
+
+        // Disconnect Accessibility mid-session -> must detach via trustedWm and re-attach on appWm
+        trustedAvailable = false
+        coordinator.onTrustedOverlayAvailabilityChanged()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(1, trustedWm.removeCount)
+        assertEquals(1, appWm.addCount)
+        assertFalse(coordinator.isBoardOverlayTrustedForTest())
+        val fallbackLp = coordinator.getBoardOverlayLayoutParamsForTest()!!
+        assertEquals(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, fallbackLp.type)
+        assertTrue(fallbackLp.alpha <= OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA + 0.0001f)
+
+        // clearOverlay detaches fallback window immediately so nothing lingers over other apps
+        coordinator.clearOverlay()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, appWm.removeCount)
+        assertNull(coordinator.getBoardOverlayViewForTest())
+
+        coordinator.destroy()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    fun `OverlayCoordinator falls back to TYPE_APPLICATION_OVERLAY when trusted WM throws BadTokenException`() {
+        org.robolectric.shadows.ShadowSettings.setCanDrawOverlays(true)
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val realWm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val appWm = TrackingWindowManager(realWm)
+        val failingTrustedWm = TrackingWindowManager(realWm) {
+            WindowManager.BadTokenException("stale accessibility token")
+        }
+
+        val coordinator = OverlayCoordinator(
+            context = context,
+            windowManager = appWm,
+            canDrawOverlaysProvider = { true },
+            trustedWindowManagerProvider = { failingTrustedWm },
+        )
+
+        val board = ScreenRect(40, 400, 1000, 1000)
+        coordinator.showBestMove("d2", "d4", board, null, BoardOrientation.WHITE_BOTTOM)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(1, failingTrustedWm.addAttemptCount)
+        assertEquals(0, failingTrustedWm.addCount)
+        assertEquals(1, appWm.addCount)
+        assertFalse(coordinator.isBoardOverlayTrustedForTest())
+        val lp = coordinator.getBoardOverlayLayoutParamsForTest()!!
+        assertEquals(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, lp.type)
+        assertTrue(lp.alpha <= OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA + 0.0001f)
+
+        coordinator.destroy()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    fun `OverlayCoordinator clearOverlay clears flashRect and detaches window completely`() {
+        org.robolectric.shadows.ShadowSettings.setCanDrawOverlays(true)
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val realWm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val appWm = TrackingWindowManager(realWm)
+
+        val coordinator = OverlayCoordinator(
+            context = context,
+            windowManager = appWm,
+            canDrawOverlaysProvider = { true },
+        )
+
+        val board = ScreenRect(0, 758, 1440, 1440)
+        coordinator.flashBoardLocked(board, 1200L)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertNotNull(coordinator.getBoardOverlayViewForTest())
+        assertEquals(1, appWm.addCount)
+
+        coordinator.clearOverlay()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(coordinator.getCurrentRenderState().hasActiveGraphics)
+        assertNull(coordinator.getCurrentRenderState().flashRect)
+        assertNull(coordinator.getBoardOverlayViewForTest())
+        assertEquals(1, appWm.removeCount)
+
+        coordinator.destroy()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    fun `computeBoardOverlayWindowBounds crops around board and OverlayTouchSafety skips TYPE_ACCESSIBILITY_OVERLAY`() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val display = ScreenRect(0, 0, 1440, 3120)
+        val s24Board = ScreenRect(0, 758, 1440, 1440)
+        val cropped = OverlayWindowManager.computeBoardOverlayWindowBounds(display, s24Board, null)
+        assertEquals(0, cropped.left)
+        assertEquals(654, cropped.top)
+        assertEquals(1440, cropped.width)
+        assertEquals(1576, cropped.height)
+
+        val fallbackOnly = OverlayWindowManager.computeBoardOverlayWindowBounds(display, null, null)
+        assertEquals(display, fallbackOnly)
+
+        val trustedParams = OverlayWindowManager.createBoardOverlayParams(
+            bounds = cropped,
+            flagSecure = false,
+            context = context,
+            trustedAccessibilityOverlay = true,
+        )
+        assertEquals(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, trustedParams.type)
+        assertEquals(1.0f, trustedParams.alpha, 0.0001f)
+        assertFalse(OverlayTouchSafety.enforceIfPassthrough(context, trustedParams))
+        assertEquals(1.0f, trustedParams.alpha, 0.0001f)
+
+        val appParams = OverlayWindowManager.createBoardOverlayParams(
+            bounds = cropped,
+            flagSecure = false,
+            context = context,
+            trustedAccessibilityOverlay = false,
+        )
+        assertEquals(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, appParams.type)
+        assertTrue(appParams.alpha <= OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA + 0.0001f)
+        appParams.alpha = 1.0f
+        assertTrue(OverlayTouchSafety.enforceIfPassthrough(context, appParams))
+        assertTrue(appParams.alpha <= OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA + 0.0001f)
+    }
+
+    private class TrackingWindowManager(
+        private val delegate: WindowManager,
+        private val throwOnAdd: (() -> Throwable)? = null,
+    ) : WindowManager by delegate {
+        var addAttemptCount = 0
+        var addCount = 0
+        var removeCount = 0
+
+        override fun addView(view: android.view.View?, params: android.view.ViewGroup.LayoutParams?) {
+            addAttemptCount++
+            throwOnAdd?.invoke()?.let { throw it }
+            delegate.addView(view, params)
+            addCount++
+        }
+
+        override fun removeViewImmediate(view: android.view.View?) {
+            delegate.removeViewImmediate(view)
+            removeCount++
+        }
     }
 }

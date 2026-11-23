@@ -174,4 +174,35 @@ class OverlayCanvasRendererTest {
             FlagSecureProbeOverlay.classifySample(null),
         )
     }
+
+    @Test
+    fun `BoardOverlayView single-layer onDraw rasterizes move arrow pixels`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val bounds = ScreenRect(0, 0, 1080, 1920)
+        val region = ScreenRect(100, 400, 800, 800)
+        val view = BoardOverlayView(context, bounds, initialSecure = false)
+        view.updateState(
+            OverlayRenderState(
+                region = region,
+                orientation = BoardOrientation.WHITE_BOTTOM,
+                fromSq = "e2",
+                toSq = "e4",
+                rankedMoves = listOf(RankedMoveArrow(1, "e2", "e4")),
+                overlayVisible = true,
+            ),
+        )
+        val bmp = Bitmap.createBitmap(1080, 1920, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        view.layout(0, 0, 1080, 1920)
+        view.draw(canvas)
+
+        val e3 = OverlayCanvasRenderer.squareCenter("e3", region, BoardOrientation.WHITE_BOTTOM)
+        var nonTransparentCount = 0
+        for (y in (e3.y.toInt() - 30)..(e3.y.toInt() + 30)) {
+            for (x in (e3.x.toInt() - 30)..(e3.x.toInt() + 30)) {
+                if (Color.alpha(bmp.getPixel(x, y)) > 0) nonTransparentCount++
+            }
+        }
+        assertTrue("Expected drawn arrow shaft pixels in single-layer View.onDraw", nonTransparentCount > 10)
+    }
 }

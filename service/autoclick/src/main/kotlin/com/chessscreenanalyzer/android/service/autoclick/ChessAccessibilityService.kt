@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import com.chessscreenanalyzer.android.core.model.PromotionProfile
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,15 +52,25 @@ object AccessibilityBridge {
         "com.oplus.browser",
     )
 
+    fun activeOverlayWindowManager(): WindowManager? = runCatching {
+        activeService?.getSystemService(WindowManager::class.java)
+    }.getOrNull()
+
     internal fun attach(service: ChessAccessibilityService) {
         activeService = service
         _isConnected.value = true
+        runCatching {
+            android.util.Log.i("ChessScreenAnalyzer", "ChessAccessibilityService connected (trusted overlay active)")
+        }
     }
 
     internal fun detach(service: ChessAccessibilityService) {
         if (activeService === service) {
             activeService = null
             _isConnected.value = false
+            runCatching {
+                android.util.Log.i("ChessScreenAnalyzer", "ChessAccessibilityService disconnected")
+            }
         }
     }
 
@@ -142,7 +153,13 @@ object AccessibilityBridge {
         path1: GestureStrokeSpec,
         path2: GestureStrokeSpec? = null,
     ): Boolean {
-        val service = activeService ?: return false
+        val service = activeService
+        if (service == null) {
+            runCatching {
+                android.util.Log.w("ChessScreenAnalyzer", "dispatchGesture skipped: ChessAccessibilityService not connected")
+            }
+            return false
+        }
         return service.dispatchGestureSuspend(path1, path2)
     }
 
@@ -203,6 +220,11 @@ class ChessAccessibilityService : AccessibilityService() {
         path1: GestureStrokeSpec,
         path2: GestureStrokeSpec? = null,
     ): Boolean {
+        val summary = if (path2 != null) {
+            "${formatStroke(path1)}, ${formatStroke(path2)}"
+        } else {
+            formatStroke(path1)
+        }
         val gesture = try {
             GestureDescription.Builder().apply {
                 addStroke(path1.toStrokeDescription())
@@ -210,19 +232,28 @@ class ChessAccessibilityService : AccessibilityService() {
                     addStroke(path2.toStrokeDescription())
                 }
             }.build()
-        } catch (_: IllegalArgumentException) {
+        } catch (e: IllegalArgumentException) {
+            runCatching {
+                android.util.Log.w("ChessScreenAnalyzer", "dispatchGesture invalid stroke ($summary): ${e.message}")
+            }
             return false
         }
 
         return suspendCancellableCoroutine { cont ->
             val callback = object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
+                    runCatching {
+                        android.util.Log.d("ChessScreenAnalyzer", "dispatchGesture onCompleted ($summary)")
+                    }
                     if (cont.isActive) {
                         cont.resume(true)
                     }
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
+                    runCatching {
+                        android.util.Log.w("ChessScreenAnalyzer", "dispatchGesture onCancelled ($summary)")
+                    }
                     if (cont.isActive) {
                         cont.resume(false)
                     }
@@ -231,6 +262,9 @@ class ChessAccessibilityService : AccessibilityService() {
 
             val dispatchRunnable = Runnable {
                 if (cont.isActive) {
+                    runCatching {
+                        android.util.Log.d("ChessScreenAnalyzer", "dispatchGesture sending ($summary)")
+                    }
                     val dispatched = try {
                         val invoker = gestureDispatchOverride
                         if (invoker != null) {
@@ -238,10 +272,16 @@ class ChessAccessibilityService : AccessibilityService() {
                         } else {
                             dispatchGesture(gesture, callback, mainHandler)
                         }
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
+                        runCatching {
+                            android.util.Log.w("ChessScreenAnalyzer", "dispatchGesture threw ($summary): ${t.message}")
+                        }
                         false
                     }
                     if (!dispatched && cont.isActive) {
+                        runCatching {
+                            android.util.Log.w("ChessScreenAnalyzer", "dispatchGesture rejected by OS ($summary)")
+                        }
                         cont.resume(false)
                     }
                 }
@@ -257,4 +297,7 @@ class ChessAccessibilityService : AccessibilityService() {
             }
         }
     }
+
+    private fun formatStroke(spec: GestureStrokeSpec): String =
+        "(${spec.startX.toInt()},${spec.startY.toInt()})->(${spec.endX.toInt()},${spec.endY.toInt()})/${spec.durationMs}ms"
 }

@@ -33,6 +33,7 @@ class OverlayCoordinator(
     private val windowManager: WindowManager = context.getSystemService(WindowManager::class.java),
     private val canDrawOverlaysProvider: () -> Boolean = { OverlayWindowManager.canDrawOverlays(context) },
     private val sentinelClearedCheck: (suspend (sx: Int, sy: Int) -> Boolean)? = null,
+    private val trustedWindowManagerProvider: () -> WindowManager? = { null },
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -59,6 +60,8 @@ class OverlayCoordinator(
 
     private var boardOverlayView: BoardOverlayView? = null
     private var boardOverlayParams: WindowManager.LayoutParams? = null
+    private var boardOverlayWindowManager: WindowManager? = null
+    private var boardOverlayIsTrusted: Boolean = false
 
     private var hudPillView: FloatingHudPillView? = null
     private var hudPillParams: WindowManager.LayoutParams? = null
@@ -99,6 +102,8 @@ class OverlayCoordinator(
 
     fun getBoardOverlayLayoutParamsForTest(): WindowManager.LayoutParams? = boardOverlayParams
 
+    fun isBoardOverlayTrustedForTest(): Boolean = boardOverlayIsTrusted
+
     fun getHudPillViewForTest(): FloatingHudPillView? = hudPillView
 
     fun setHudCallbacks(callbacks: HudActionCallbacks) {
@@ -131,10 +136,15 @@ class OverlayCoordinator(
         val evalStr = AnalysisResult.formatScoreWhite(result?.scoreWhiteCp, result?.mateWhite)
             .takeIf { it != "?" }
             ?: AnalysisResult.formatScore(result?.scoreCp)
+        val targetWindowBounds = OverlayWindowManager.computeBoardOverlayWindowBounds(
+            displayBounds = displayBounds,
+            region = region,
+            flashRect = renderState.flashRect,
+        )
         val sentinel = if (_flagSecureMode.value == FlagSecureMode.PASS_THROUGH) {
             null
         } else {
-            OverlayCanvasRenderer.pickOffBoardSentinelPoint(displayBounds, region)
+            OverlayCanvasRenderer.pickOffBoardSentinelPoint(targetWindowBounds, region)
         }
 
         updateRenderState { prev ->
@@ -182,8 +192,13 @@ class OverlayCoordinator(
                 message.contains("failed", ignoreCase = true)
             )
         val effectiveRegion = region ?: renderState.region
+        val targetWindowBounds = OverlayWindowManager.computeBoardOverlayWindowBounds(
+            displayBounds = displayBounds,
+            region = effectiveRegion,
+            flashRect = renderState.flashRect,
+        )
         val sentinel = if (message != null && _flagSecureMode.value != FlagSecureMode.PASS_THROUGH) {
-            OverlayCanvasRenderer.pickOffBoardSentinelPoint(displayBounds, effectiveRegion)
+            OverlayCanvasRenderer.pickOffBoardSentinelPoint(targetWindowBounds, effectiveRegion)
         } else {
             null
         }
@@ -240,6 +255,7 @@ class OverlayCoordinator(
 
     fun clearOverlay() {
         mainHandler.removeCallbacks(dismissRunnable)
+        mainHandler.removeCallbacks(flashClearRunnable)
         updateRenderState { prev ->
             prev.copy(
                 fromSq = null,
@@ -251,8 +267,27 @@ class OverlayCoordinator(
                 mateWhite = null,
                 warningMessage = null,
                 warningIsError = false,
+                flashRect = null,
+                flashLabel = "",
                 sentinelPoint = null,
             )
+        }
+    }
+
+    fun onTrustedOverlayAvailabilityChanged() {
+        runOnMain {
+            val desiredTrustedWm = runCatching { trustedWindowManagerProvider() }.getOrNull()
+            val modeChanged = (desiredTrustedWm != null) != boardOverlayIsTrusted ||
+                (desiredTrustedWm != null && boardOverlayWindowManager !== desiredTrustedWm)
+            if (boardOverlayView != null && modeChanged) {
+                detachBoardOverlayView()
+            }
+            if (!flagSecureProbeRunning && renderState.hasActiveGraphics &&
+                (desiredTrustedWm != null || canDrawOverlays())
+            ) {
+                ensureBoardOverlayAttached()
+                boardOverlayView?.updateState(renderState)
+            }
         }
     }
 
@@ -327,11 +362,7 @@ class OverlayCoordinator(
     ): FlagSecureMode {
         withContext(Dispatchers.Main) {
             flagSecureProbeRunning = true
-            boardOverlayView?.let { bv ->
-                if (bv.isAttachedToWindow) {
-                    runCatching { windowManager.removeViewImmediate(bv) }
-                }
-            }
+            detachBoardOverlayView()
         }
         return try {
             val result = FlagSecureProbeOverlay.runProbe(
@@ -345,13 +376,15 @@ class OverlayCoordinator(
             val useSecure = result == FlagSecureMode.PASS_THROUGH
             withContext(Dispatchers.Main) {
                 flagSecureProbeRunning = false
-                if (renderState.hasActiveGraphics && canDrawOverlays()) {
+                val canAttachBoard = runCatching { trustedWindowManagerProvider() }.getOrNull() != null || canDrawOverlays()
+                if (renderState.hasActiveGraphics && canAttachBoard) {
                     ensureBoardOverlayAttached()
                 }
                 boardOverlayView?.let { bv ->
+                    val ownerWm = boardOverlayWindowManager ?: windowManager
                     boardOverlayParams?.let { lp ->
                         OverlayWindowManager.updateFlagSecure(
-                            windowManager = windowManager,
+                            windowManager = ownerWm,
                             view = bv,
                             params = lp,
                             secure = useSecure,
@@ -377,7 +410,8 @@ class OverlayCoordinator(
             if (flagSecureProbeRunning) {
                 withContext(Dispatchers.Main + kotlinx.coroutines.NonCancellable) {
                     flagSecureProbeRunning = false
-                    if (renderState.hasActiveGraphics && canDrawOverlays()) {
+                    val canAttachBoard = runCatching { trustedWindowManagerProvider() }.getOrNull() != null || canDrawOverlays()
+                    if (renderState.hasActiveGraphics && canAttachBoard) {
                         ensureBoardOverlayAttached()
                     }
                 }
@@ -523,16 +557,22 @@ class OverlayCoordinator(
         runOnMain {
             val resolved = newBounds ?: OverlayWindowManager.physicalDisplayBounds(context)
             displayBounds = resolved
+            val windowBounds = OverlayWindowManager.computeBoardOverlayWindowBounds(
+                displayBounds = resolved,
+                region = renderState.region,
+                flashRect = renderState.flashRect,
+            )
+            val activeWm = boardOverlayWindowManager ?: windowManager
             boardOverlayView?.let { bv ->
                 bv.updateDisplayBounds(resolved)
                 boardOverlayParams?.let { lp ->
-                    lp.x = resolved.left
-                    lp.y = resolved.top
-                    lp.width = resolved.width
-                    lp.height = resolved.height
+                    lp.x = windowBounds.left
+                    lp.y = windowBounds.top
+                    lp.width = windowBounds.width
+                    lp.height = windowBounds.height
                     OverlayTouchSafety.enforceIfPassthrough(context, lp)
                     if (bv.isAttachedToWindow) {
-                        runCatching { windowManager.updateViewLayout(bv, lp) }
+                        runCatching { activeWm.updateViewLayout(bv, lp) }
                     }
                 }
             }
@@ -548,11 +588,7 @@ class OverlayCoordinator(
                 if (sv.isAttachedToWindow) runCatching { windowManager.removeViewImmediate(sv) }
             }
             activeSelectorView = null
-            boardOverlayView?.let { bv ->
-                if (bv.isAttachedToWindow) runCatching { windowManager.removeViewImmediate(bv) }
-            }
-            boardOverlayView = null
-            boardOverlayParams = null
+            detachBoardOverlayView()
             hudPillView?.let { hv ->
                 if (hv.isAttachedToWindow) runCatching { windowManager.removeViewImmediate(hv) }
             }
@@ -581,43 +617,139 @@ class OverlayCoordinator(
         runOnMain {
             if (!next.hasActiveGraphics) {
                 boardOverlayView?.updateState(next)
+                detachBoardOverlayView()
                 return@runOnMain
             }
-            if (!canDrawOverlays()) return@runOnMain
             if (flagSecureProbeRunning) {
                 boardOverlayView?.updateState(next)
                 return@runOnMain
             }
+            val hasTrustedWm = runCatching { trustedWindowManagerProvider() }.getOrNull() != null
+            if (!hasTrustedWm && !canDrawOverlays()) return@runOnMain
             ensureBoardOverlayAttached()
             boardOverlayView?.updateState(next)
         }
     }
 
-    private fun ensureBoardOverlayAttached() {
-        val existing = boardOverlayView
-        if (existing != null && existing.isAttachedToWindow) {
-            boardOverlayParams?.let { lp ->
-                if (OverlayTouchSafety.enforceIfPassthrough(context, lp)) {
-                    runCatching { windowManager.updateViewLayout(existing, lp) }
-                }
+    private fun detachBoardOverlayView() {
+        val ownerWm = boardOverlayWindowManager ?: windowManager
+        boardOverlayView?.let { bv ->
+            if (bv.isAttachedToWindow) {
+                runCatching { ownerWm.removeViewImmediate(bv) }
             }
-            return
         }
+        boardOverlayView = null
+        boardOverlayParams = null
+        boardOverlayWindowManager = null
+        boardOverlayIsTrusted = false
+        temporarilyHidden = false
+    }
+
+    private fun ensureBoardOverlayAttached() {
         val bounds = OverlayWindowManager.physicalDisplayBounds(context)
         displayBounds = bounds
+        val windowBounds = OverlayWindowManager.computeBoardOverlayWindowBounds(
+            displayBounds = bounds,
+            region = renderState.region,
+            flashRect = renderState.flashRect,
+        )
+        val desiredTrustedWm = runCatching { trustedWindowManagerProvider() }.getOrNull()
+        val existing = boardOverlayView
+        if (existing != null && existing.isAttachedToWindow) {
+            val trustMismatch = (desiredTrustedWm != null) != boardOverlayIsTrusted ||
+                (desiredTrustedWm != null && boardOverlayWindowManager !== desiredTrustedWm)
+            if (!trustMismatch) {
+                existing.updateDisplayBounds(bounds)
+                boardOverlayParams?.let { lp ->
+                    val boundsChanged = lp.x != windowBounds.left ||
+                        lp.y != windowBounds.top ||
+                        lp.width != windowBounds.width ||
+                        lp.height != windowBounds.height
+                    lp.x = windowBounds.left
+                    lp.y = windowBounds.top
+                    lp.width = windowBounds.width
+                    lp.height = windowBounds.height
+                    val alphaChanged = OverlayTouchSafety.enforceIfPassthrough(context, lp)
+                    if (boundsChanged || alphaChanged) {
+                        val ownerWm = boardOverlayWindowManager ?: windowManager
+                        runCatching { ownerWm.updateViewLayout(existing, lp) }
+                    }
+                }
+                return
+            }
+            detachBoardOverlayView()
+        }
+
         val useSecure = _flagSecureMode.value == FlagSecureMode.PASS_THROUGH
-        val lp = OverlayWindowManager.createBoardOverlayParams(
-            bounds = bounds,
+        if (desiredTrustedWm != null) {
+            val trustedLp = OverlayWindowManager.createBoardOverlayParams(
+                bounds = windowBounds,
+                flagSecure = useSecure,
+                context = context,
+                trustedAccessibilityOverlay = true,
+            )
+            val view = BoardOverlayView(context, bounds, initialSecure = useSecure)
+            val addedTrusted = try {
+                desiredTrustedWm.addView(view, trustedLp)
+                true
+            } catch (t: Throwable) {
+                runCatching {
+                    android.util.Log.w(
+                        "ChessScreenAnalyzer",
+                        "Trusted TYPE_ACCESSIBILITY_OVERLAY attach failed (${t.javaClass.simpleName}: ${t.message}); falling back",
+                    )
+                }
+                false
+            }
+            if (addedTrusted) {
+                boardOverlayView = view
+                boardOverlayParams = trustedLp
+                boardOverlayWindowManager = desiredTrustedWm
+                boardOverlayIsTrusted = true
+                runCatching {
+                    android.util.Log.i(
+                        "ChessScreenAnalyzer",
+                        "BoardOverlay attached: type=TYPE_ACCESSIBILITY_OVERLAY alpha=${trustedLp.alpha} bounds=${windowBounds.left},${windowBounds.top},${windowBounds.width}x${windowBounds.height}",
+                    )
+                }
+                return
+            }
+        }
+
+        if (!canDrawOverlays()) return
+        val appLp = OverlayWindowManager.createBoardOverlayParams(
+            bounds = windowBounds,
             flagSecure = useSecure,
             context = context,
+            trustedAccessibilityOverlay = false,
         )
-        OverlayTouchSafety.enforceIfPassthrough(context, lp)
-        val view = existing ?: BoardOverlayView(context, bounds, initialSecure = useSecure)
+        OverlayTouchSafety.enforceIfPassthrough(context, appLp)
+        val view = boardOverlayView?.takeIf { !it.isAttachedToWindow }
+            ?: BoardOverlayView(context, bounds, initialSecure = useSecure)
         view.updateDisplayBounds(bounds)
-        boardOverlayView = view
-        boardOverlayParams = lp
-        if (!view.isAttachedToWindow) {
-            runCatching { windowManager.addView(view, lp) }
+        val addedFallback = try {
+            windowManager.addView(view, appLp)
+            true
+        } catch (t: Throwable) {
+            runCatching {
+                android.util.Log.w(
+                    "ChessScreenAnalyzer",
+                    "BoardOverlay TYPE_APPLICATION_OVERLAY attach failed (${t.javaClass.simpleName}: ${t.message})",
+                )
+            }
+            false
+        }
+        if (addedFallback) {
+            boardOverlayView = view
+            boardOverlayParams = appLp
+            boardOverlayWindowManager = windowManager
+            boardOverlayIsTrusted = false
+            runCatching {
+                android.util.Log.i(
+                    "ChessScreenAnalyzer",
+                    "BoardOverlay attached: type=TYPE_APPLICATION_OVERLAY alpha=${appLp.alpha} bounds=${windowBounds.left},${windowBounds.top},${windowBounds.width}x${windowBounds.height}",
+                )
+            }
         }
     }
 
