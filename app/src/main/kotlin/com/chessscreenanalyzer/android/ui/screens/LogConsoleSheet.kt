@@ -21,21 +21,22 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.chessscreenanalyzer.android.core.model.AppThemeMode
 import com.chessscreenanalyzer.android.ui.state.LogFilter
-import com.chessscreenanalyzer.android.ui.theme.MatteObsidianColors
-import com.chessscreenanalyzer.android.ui.theme.MatteObsidianTheme
+import com.chessscreenanalyzer.android.ui.theme.AppTheme
+import com.chessscreenanalyzer.android.ui.theme.ChessAnalyzerTheme
 
 @Composable
 fun LogConsoleSheet(
@@ -47,6 +48,7 @@ fun LogConsoleSheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val c = AppTheme.colors
     val filtered = remember(logs, selectedFilter) {
         when (selectedFilter) {
             LogFilter.ALL -> logs
@@ -63,13 +65,13 @@ fun LogConsoleSheet(
 
     Surface(
         modifier = modifier.fillMaxWidth(),
-        color = MatteObsidianColors.CardSurface,
+        color = c.surface,
         shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 12.dp, bottomEnd = 12.dp),
-        border = BorderStroke(1.dp, MatteObsidianColors.SubtleBorder),
+        border = BorderStroke(1.dp, c.outlineVariant),
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -77,33 +79,48 @@ fun LogConsoleSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = "RUNTIME CONSOLE (${filtered.size})",
-                    color = MatteObsidianColors.TextPrimary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
-                    letterSpacing = 0.8.sp,
+                    text = "Runtime Console (${filtered.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = c.onBackground,
                 )
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Surface(
                         onClick = { onExportLogs(filtered.joinToString("\n")) },
-                        color = MatteObsidianColors.ElevatedCard,
-                        shape = RoundedCornerShape(7.dp),
-                        border = BorderStroke(1.dp, MatteObsidianColors.SubtleBorder),
+                        color = c.pillThumb,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, c.pillThumbBorder),
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(Icons.Rounded.IosShare, contentDescription = null, tint = MatteObsidianColors.Sky, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Export", color = MatteObsidianColors.Sky, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            Icon(Icons.Rounded.IosShare, contentDescription = null, tint = c.primary, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = "Export",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = c.primary,
+                                ),
+                            )
                         }
                     }
-                    IconButton(onClick = onClearLogs, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Rounded.DeleteSweep, contentDescription = "Clear logs", tint = MatteObsidianColors.TextSecondary, modifier = Modifier.size(18.dp))
+                    IconButton(onClick = onClearLogs, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            Icons.Rounded.DeleteSweep,
+                            contentDescription = "Clear logs",
+                            tint = c.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = MatteObsidianColors.TextSecondary, modifier = Modifier.size(18.dp))
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Close",
+                            tint = c.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
             }
@@ -115,36 +132,38 @@ fun LogConsoleSheet(
                 LogFilter.entries.forEach { filter ->
                     val active = filter == selectedFilter
                     Surface(
-                        modifier = Modifier.clickable { onSelectFilter(filter) },
-                        color = if (active) MatteObsidianColors.SkyDeep else MatteObsidianColors.ElevatedCard,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { onSelectFilter(filter) },
+                        color = if (active) c.primarySoft else c.pillTrack,
                         shape = RoundedCornerShape(999.dp),
                         border = BorderStroke(
                             1.dp,
-                            if (active) MatteObsidianColors.Sky else MatteObsidianColors.SubtleBorder,
+                            if (active) c.primaryBorder else c.outlineVariant,
                         ),
                     ) {
                         Text(
                             text = filter.label,
-                            color = if (active) Color(0xFF7DD3FC) else MatteObsidianColors.TextSecondary,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (active) c.primary else c.onSurfaceVariant,
+                            ),
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
                         )
                     }
                 }
             }
 
             Surface(
-                color = MatteObsidianColors.VoidBg,
-                shape = RoundedCornerShape(9.dp),
-                border = BorderStroke(1.dp, MatteObsidianColors.PillInput),
+                color = c.logSurface,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, c.outlineVariant),
             ) {
                 if (filtered.isEmpty()) {
                     Text(
                         text = "No matching log entries.",
-                        color = MatteObsidianColors.TextMuted,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
+                        style = MaterialTheme.typography.labelSmall.copy(color = c.mutedInk),
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(14.dp),
@@ -154,22 +173,23 @@ fun LogConsoleSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 180.dp, max = 380.dp)
-                            .padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         items(filtered) { line ->
                             val color = when {
-                                line.contains("[ERROR]") -> MatteObsidianColors.Crimson
-                                line.contains("[WARN]") -> MatteObsidianColors.Amber
-                                line.contains("Best move", ignoreCase = true) -> MatteObsidianColors.Emerald
-                                else -> MatteObsidianColors.TextSecondary
+                                line.contains("[ERROR]") -> c.destructive
+                                line.contains("[WARN]") -> c.warning
+                                line.contains("Best move", ignoreCase = true) -> c.positive
+                                else -> c.onBackground
                             }
                             Text(
                                 text = line,
-                                color = color,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.5.sp,
-                                lineHeight = 14.sp,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    color = color,
+                                ),
                             )
                         }
                     }
@@ -179,7 +199,7 @@ fun LogConsoleSheet(
     }
 }
 
-@Preview(showBackground = true, backgroundColor = 0xFF0B0D11, widthDp = 412, heightDp = 460)
+@Preview(showBackground = true, backgroundColor = 0xFFF9F5D7, widthDp = 412, heightDp = 460)
 @Composable
 fun LogConsolePreview() {
     val sampleLogs = listOf(
@@ -190,7 +210,7 @@ fun LogConsolePreview() {
         "09:10:05.810 [INFO] Best move d2d3 (+0.42) depth=18 nps=264000",
         "09:10:08.004 [ERROR] Single-app capture detected: re-select Entire Screen to keep HUD visible",
     )
-    MatteObsidianTheme {
+    ChessAnalyzerTheme(themeMode = AppThemeMode.LIGHT) {
         LogConsoleSheet(
             logs = sampleLogs,
             selectedFilter = LogFilter.ALL,
@@ -199,7 +219,7 @@ fun LogConsolePreview() {
             onClearLogs = {},
             onDismiss = {},
             modifier = Modifier
-                .background(MatteObsidianColors.VoidBg)
+                .background(AppTheme.colors.background)
                 .padding(8.dp),
         )
     }

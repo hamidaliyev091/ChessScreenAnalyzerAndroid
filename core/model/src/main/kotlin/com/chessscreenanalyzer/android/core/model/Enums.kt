@@ -107,3 +107,15 @@ enum class SpeedProfile(val id: String) {
             entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: AUTO_CLOCK
     }
 }
+
+@Serializable
+enum class AppThemeMode(val id: String) {
+    SYSTEM("system"),
+    LIGHT("light"),
+    DARK("dark");
+
+    companion object {
+        fun fromId(id: String?): AppThemeMode =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: LIGHT
+    }
+}

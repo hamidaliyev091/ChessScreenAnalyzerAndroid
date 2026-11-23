@@ -1,10 +1,12 @@
 package com.chessscreenanalyzer.android.service.overlay
 
 import android.content.Context
+import android.content.res.Configuration
 import android.os.Handler
 import android.os.Looper
 import android.view.WindowManager
 import com.chessscreenanalyzer.android.core.model.AnalysisResult
+import com.chessscreenanalyzer.android.core.model.AppThemeMode
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.FlagSecureMode
@@ -292,7 +294,26 @@ class OverlayCoordinator(
 
     fun updateDisplayConfig(config: ChessConfig) {
         currentConfig = config.sanitized()
-        updateRenderState { it.copy(config = currentConfig, overlayVisible = currentConfig.overlayEnabled) }
+        val dark = resolveIsDarkTheme()
+        updateRenderState {
+            it.copy(
+                config = currentConfig,
+                overlayVisible = currentConfig.overlayEnabled,
+                isDarkTheme = dark,
+            )
+        }
+        runOnMain {
+            hudPillView?.setDarkTheme(dark)
+        }
+    }
+
+    private fun resolveIsDarkTheme(): Boolean = when (currentConfig.themeMode) {
+        AppThemeMode.DARK -> true
+        AppThemeMode.LIGHT -> false
+        AppThemeMode.SYSTEM -> {
+            val nightMask = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+            nightMask == Configuration.UI_MODE_NIGHT_YES
+        }
     }
 
     suspend fun runFlagSecureProbe(
@@ -426,6 +447,7 @@ class OverlayCoordinator(
                     context = context,
                     displayBounds = displayBounds,
                     initialSelection = initialSelection,
+                    isDarkTheme = resolveIsDarkTheme(),
                     onResult = finish,
                 )
                 activeSelectorView = selector
@@ -550,13 +572,16 @@ class OverlayCoordinator(
         val startX = bounds.left + OverlayWindowManager.dpToPx(context, 16f)
         val startY = bounds.top + OverlayWindowManager.dpToPx(context, 84f)
         val lp = OverlayWindowManager.createHudPillParams(startX, startY, flagSecure = useSecure)
+        val dark = resolveIsDarkTheme()
         val pill = existing ?: FloatingHudPillView(
             context = context,
             windowManager = windowManager,
             displayBounds = bounds,
             layoutParams = lp,
             callbacks = hudCallbacks,
+            initialDarkTheme = dark,
         )
+        pill.setDarkTheme(dark)
         hudPillView = pill
         hudPillParams = lp
         if (!pill.isAttachedToWindow) {

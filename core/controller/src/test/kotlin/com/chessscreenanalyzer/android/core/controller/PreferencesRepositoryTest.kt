@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.chessscreenanalyzer.android.core.model.AppMode
+import com.chessscreenanalyzer.android.core.model.AppThemeMode
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
 import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.GestureStyle
@@ -146,5 +147,27 @@ class PreferencesRepositoryTest {
 
         repo.updateConfig { it.copy(speedProfile = SpeedProfile.AUTO_CLOCK) }
         assertEquals(SpeedProfile.AUTO_CLOCK, repo.getConfig().speedProfile)
+    }
+
+    @Test
+    fun `themeMode defaults to LIGHT, persists across SYSTEM LIGHT DARK, and legacy json defaults to LIGHT`() = runTest {
+        val ds = InMemoryPreferencesDataStore()
+        val repo = PreferencesRepository(ds)
+
+        assertEquals(AppThemeMode.LIGHT, repo.getConfig().themeMode)
+
+        ds.edit {
+            it[stringPreferencesKey("chess_config_json")] = """{"threads":2,"mode":"overlay"}"""
+        }
+        assertEquals(AppThemeMode.LIGHT, repo.getConfig().themeMode)
+
+        repo.updateConfig { it.copy(themeMode = AppThemeMode.DARK) }
+        assertEquals(AppThemeMode.DARK, repo.getConfig().themeMode)
+
+        repo.updateConfig { it.copy(themeMode = AppThemeMode.SYSTEM) }
+        assertEquals(AppThemeMode.SYSTEM, repo.getConfig().themeMode)
+
+        repo.updateConfig { it.copy(themeMode = AppThemeMode.LIGHT) }
+        assertEquals(AppThemeMode.LIGHT, repo.getConfig().themeMode)
     }
 }

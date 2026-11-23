@@ -17,11 +17,11 @@ import androidx.compose.ui.graphics.vector.PathParser
  */
 object StauntonPieces {
 
-    private val WHITE_FILL = Color(0xFFF8FAFC)
-    private val WHITE_STROKE = Color(0xFF111827)
-    private val BLACK_FILL = Color(0xFF12161E)
-    private val BLACK_STROKE = Color(0xFFCBD5E1)
-    private val BLACK_ACCENT = Color(0xFF94A3B8)
+    private val WHITE_FILL = Color(0xFFFFFDF2)
+    private val WHITE_STROKE = Color(0xFF3C2A1E)
+    private val BLACK_FILL = Color(0xFF322923)
+    private val BLACK_STROKE = Color(0xFFE6D9B8)
+    private val BLACK_ACCENT = Color(0xFFC9BD99)
 
     private fun parsePath(d: String): Path = PathParser().parsePathString(d).toPath()
 

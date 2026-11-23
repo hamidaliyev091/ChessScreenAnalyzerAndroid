@@ -35,6 +35,7 @@ class RegionSelectorOverlayView(
     context: Context,
     private val displayBounds: ScreenRect,
     initialSelection: ScreenRect? = null,
+    private val isDarkTheme: Boolean = false,
     private val onResult: (ScreenRect?) -> Unit,
 ) : FrameLayout(context) {
 
@@ -72,6 +73,15 @@ class RegionSelectorOverlayView(
         drawCanvasView = SelectorCanvasView(context)
         addView(drawCanvasView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
+        val dockBg = if (isDarkTheme) Color.argb(242, 50, 48, 47) else Color.argb(242, 249, 245, 215)
+        val dockBorder = if (isDarkTheme) Color.rgb(90, 82, 76) else Color.rgb(201, 189, 153)
+        val chipBg = if (isDarkTheme) Color.rgb(60, 56, 54) else Color.rgb(239, 231, 199)
+        val accentPositive = if (isDarkTheme) Color.rgb(169, 182, 101) else Color.rgb(91, 122, 44)
+        val accentPrimary = if (isDarkTheme) Color.rgb(231, 138, 78) else Color.rgb(195, 94, 10)
+        val onPrimary = if (isDarkTheme) Color.rgb(40, 40, 40) else Color.rgb(255, 253, 242)
+        val stopBg = if (isDarkTheme) Color.rgb(62, 41, 40) else Color.rgb(245, 221, 214)
+        val stopFg = if (isDarkTheme) Color.rgb(234, 105, 98) else Color.rgb(184, 59, 42)
+
         dockContainer = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -79,19 +89,19 @@ class RegionSelectorOverlayView(
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(16f).toFloat()
-                setColor(Color.argb(242, 18, 22, 30))
-                setStroke(dp(1f), Color.rgb(43, 52, 69))
+                setColor(dockBg)
+                setStroke(dp(1f), dockBorder)
             }
-            elevation = dp(8f).toFloat()
+            elevation = dp(6f).toFloat()
         }
 
-        snapBtn = makeDockButton("Square: ON", Color.rgb(30, 36, 48), Color.rgb(16, 185, 129)) {
+        snapBtn = makeDockButton("Square: ON", chipBg, accentPositive, dockBorder) {
             toggleSquareSnap()
         }
-        cancelBtn = makeDockButton("Cancel", Color.rgb(36, 18, 23), Color.rgb(253, 164, 175)) {
+        cancelBtn = makeDockButton("Cancel", stopBg, stopFg, stopFg) {
             finishWith(null)
         }
-        lockBtn = makeDockButton("Lock Board", Color.rgb(16, 185, 129), Color.rgb(5, 26, 18)) {
+        lockBtn = makeDockButton("Lock Board", accentPrimary, onPrimary, accentPrimary) {
             confirmLock()
         }
 
@@ -105,10 +115,10 @@ class RegionSelectorOverlayView(
         }
         addView(dockContainer, dockLp)
 
-        topCancelBtn = makeDockButton("Cancel (✕)", Color.rgb(68, 22, 31), Color.rgb(253, 164, 175)) {
+        topCancelBtn = makeDockButton("Cancel (✕)", stopBg, stopFg, stopFg) {
             finishWith(null)
         }.apply {
-            elevation = dp(8f).toFloat()
+            elevation = dp(6f).toFloat()
         }
         val topCancelLp = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
             gravity = Gravity.TOP or Gravity.END
@@ -132,8 +142,10 @@ class RegionSelectorOverlayView(
     fun toggleSquareSnap() {
         snapSquareEnabled = !snapSquareEnabled
         snapBtn.text = if (snapSquareEnabled) "Square: ON" else "Square: Free"
+        val onColor = if (isDarkTheme) Color.rgb(169, 182, 101) else Color.rgb(91, 122, 44)
+        val offColor = if (isDarkTheme) Color.rgb(168, 153, 132) else Color.rgb(111, 93, 75)
         snapBtn.setTextColor(
-            if (snapSquareEnabled) Color.rgb(16, 185, 129) else Color.rgb(148, 163, 184),
+            if (snapSquareEnabled) onColor else offColor,
         )
         if (snapSquareEnabled) {
             selectionLocal = selectionLocal?.let { snapRectToSquare(it) }
@@ -312,13 +324,14 @@ class RegionSelectorOverlayView(
         label: String,
         bgColor: Int,
         fgColor: Int,
+        borderColor: Int,
         onClick: () -> Unit,
     ): TextView {
         val bg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(10f).toFloat()
             setColor(bgColor)
-            setStroke(dp(1f), Color.rgb(43, 52, 69))
+            setStroke(dp(1f), borderColor)
         }
         return TextView(context).apply {
             text = label
@@ -344,39 +357,39 @@ class RegionSelectorOverlayView(
     private inner class SelectorCanvasView(context: Context) : View(context) {
         private val scrimPaint = Paint().apply {
             style = Paint.Style.FILL
-            color = Color.argb(150, 7, 9, 13)
+            color = Color.argb(145, 24, 20, 16)
         }
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = dp(2.2f).toFloat()
-            color = Color.rgb(16, 185, 129)
+            color = if (isDarkTheme) Color.rgb(231, 138, 78) else Color.rgb(195, 94, 10)
         }
         private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 1.5f
-            color = Color.argb(120, 56, 189, 248)
+            color = if (isDarkTheme) Color.argb(130, 169, 182, 101) else Color.argb(130, 91, 122, 44)
             pathEffect = DashPathEffect(floatArrayOf(8f, 6f), 0f)
         }
         private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.rgb(52, 211, 153)
+            color = if (isDarkTheme) Color.rgb(231, 138, 78) else Color.rgb(195, 94, 10)
         }
         private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.argb(238, 18, 22, 30)
+            color = if (isDarkTheme) Color.argb(242, 50, 48, 47) else Color.argb(242, 249, 245, 215)
         }
         private val badgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 1.8f
-            color = Color.rgb(16, 185, 129)
+            color = if (isDarkTheme) Color.rgb(231, 138, 78) else Color.rgb(195, 94, 10)
         }
         private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(238, 242, 246)
+            color = if (isDarkTheme) Color.rgb(235, 219, 178) else Color.rgb(79, 56, 41)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             textSize = dp(12f).toFloat()
         }
         private val hintTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(238, 242, 246)
+            color = Color.rgb(249, 245, 215)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             textSize = dp(14f).toFloat()
             textAlign = Paint.Align.CENTER

@@ -13,7 +13,9 @@ import android.view.WindowManager
 import androidx.test.core.app.ApplicationProvider
 import com.chessscreenanalyzer.android.core.model.AnalysisLine
 import com.chessscreenanalyzer.android.core.model.AnalysisResult
+import com.chessscreenanalyzer.android.core.model.AppThemeMode
 import com.chessscreenanalyzer.android.core.model.BoardOrientation
+import com.chessscreenanalyzer.android.core.model.ChessConfig
 import com.chessscreenanalyzer.android.core.model.FlagSecureMode
 import com.chessscreenanalyzer.android.core.model.GameOverReason
 import com.chessscreenanalyzer.android.core.model.MachineState
@@ -344,23 +346,23 @@ class OverlayCoordinatorAndHudTest {
             gameOverReason = GameOverReason.FLAGGED_SELF,
         )
 
-        val slateLabelColor = Color.rgb(203, 213, 225)
-        val slateDotColor = Color.rgb(148, 163, 184)
-        val amberColor = Color.rgb(245, 158, 11)
-        val crimsonColor = Color.rgb(244, 63, 94)
+        val gameOverLabelColor = FloatingHudPillView.LIGHT_GAME_OVER_TEXT
+        val gameOverDotColor = FloatingHudPillView.LIGHT_GAME_OVER_DOT
+        val amberColor = FloatingHudPillView.LIGHT_AMBER
+        val crimsonColor = FloatingHudPillView.LIGHT_CRIMSON
 
         assertEquals("Game Over", hud.getEvalLabelTextForTest())
         assertFalse(hud.isDisarmAlertActiveForTest())
         assertEquals("Arm", hud.getArmButtonTextForTest())
         assertEquals("Pause", hud.getStartPauseButtonTextForTest())
-        assertEquals(slateLabelColor, hud.getEvalLabelTextColorForTest())
-        assertEquals(slateDotColor, hud.getCurrentDotColorForTest())
+        assertEquals(gameOverLabelColor, hud.getEvalLabelTextColorForTest())
+        assertEquals(gameOverDotColor, hud.getCurrentDotColorForTest())
         assertNotEquals(alertDotColor, hud.getCurrentDotColorForTest())
         assertNotEquals(alertTextColor, hud.getEvalLabelTextColorForTest())
         assertNotEquals(amberColor, hud.getCurrentDotColorForTest())
         assertNotEquals(crimsonColor, hud.getCurrentDotColorForTest())
 
-        // Clearing back to GameOverReason.NONE restores normal eval text & emerald dot
+        // Clearing back to GameOverReason.NONE restores Gruvbox Light text & olive dot
         hud.updateHudState(
             state = MachineState.IDLE,
             evalText = "+0.25",
@@ -372,10 +374,10 @@ class OverlayCoordinatorAndHudTest {
         )
         assertEquals("+0.25", hud.getEvalLabelTextForTest())
         assertFalse(hud.isDisarmAlertActiveForTest())
-        assertEquals(Color.rgb(238, 242, 246), hud.getEvalLabelTextColorForTest())
-        assertEquals(Color.rgb(16, 185, 129), hud.getCurrentDotColorForTest())
+        assertEquals(FloatingHudPillView.LIGHT_TEXT_PRIMARY, hud.getEvalLabelTextColorForTest())
+        assertEquals(FloatingHudPillView.LIGHT_POSITIVE, hud.getCurrentDotColorForTest())
 
-        // Verify OverlayCoordinator forwards GameOverReason.CHECKMATE and clears cleanly
+        // Verify OverlayCoordinator forwards GameOverReason.CHECKMATE, clears cleanly, and switches Dark theme
         val coordinator = OverlayCoordinator(
             context = context,
             canDrawOverlaysProvider = { true },
@@ -398,8 +400,8 @@ class OverlayCoordinatorAndHudTest {
         assertEquals("Game Over", attachedPill!!.getEvalLabelTextForTest())
         assertFalse(attachedPill.isDisarmAlertActiveForTest())
         assertEquals("Arm", attachedPill.getArmButtonTextForTest())
-        assertEquals(slateLabelColor, attachedPill.getEvalLabelTextColorForTest())
-        assertEquals(slateDotColor, attachedPill.getCurrentDotColorForTest())
+        assertEquals(gameOverLabelColor, attachedPill.getEvalLabelTextColorForTest())
+        assertEquals(gameOverDotColor, attachedPill.getCurrentDotColorForTest())
 
         coordinator.updateHudState(
             state = MachineState.IDLE,
@@ -412,7 +414,13 @@ class OverlayCoordinatorAndHudTest {
         )
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertEquals("0.0", attachedPill.getEvalLabelTextForTest())
-        assertEquals(Color.rgb(16, 185, 129), attachedPill.getCurrentDotColorForTest())
+        assertEquals(FloatingHudPillView.LIGHT_POSITIVE, attachedPill.getCurrentDotColorForTest())
+
+        coordinator.updateDisplayConfig(ChessConfig(themeMode = AppThemeMode.DARK))
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(FloatingHudPillView.DARK_TEXT_PRIMARY, attachedPill.getEvalLabelTextColorForTest())
+        assertEquals(FloatingHudPillView.DARK_POSITIVE, attachedPill.getCurrentDotColorForTest())
+        assertTrue(coordinator.getCurrentRenderState().isDarkTheme)
 
         coordinator.destroy()
         Shadows.shadowOf(Looper.getMainLooper()).idle()

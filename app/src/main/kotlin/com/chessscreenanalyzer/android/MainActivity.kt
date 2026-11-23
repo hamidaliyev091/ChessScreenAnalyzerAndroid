@@ -6,6 +6,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -16,22 +17,29 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.platform.LocalView
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.chessscreenanalyzer.android.core.model.ScreenRect
 import com.chessscreenanalyzer.android.core.vision.ModelManager
@@ -46,8 +54,10 @@ import com.chessscreenanalyzer.android.ui.screens.OnboardingWizardScreen
 import com.chessscreenanalyzer.android.ui.screens.SettingsActions
 import com.chessscreenanalyzer.android.ui.screens.SettingsScreen
 import com.chessscreenanalyzer.android.ui.state.AppDestination
-import com.chessscreenanalyzer.android.ui.theme.MatteObsidianColors
-import com.chessscreenanalyzer.android.ui.theme.MatteObsidianTheme
+import com.chessscreenanalyzer.android.ui.state.MainUiState
+import com.chessscreenanalyzer.android.ui.theme.AppTheme
+import com.chessscreenanalyzer.android.ui.theme.ChessAnalyzerTheme
+import com.chessscreenanalyzer.android.ui.theme.resolveIsDarkTheme
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -98,8 +108,21 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            MatteObsidianTheme {
-                MainAppRoot()
+            val state by viewModel.uiState.collectAsStateWithLifecycle()
+            val isDark = resolveIsDarkTheme(state.config.themeMode)
+            ChessAnalyzerTheme(themeMode = state.config.themeMode) {
+                val view = LocalView.current
+                val bgColor = MaterialTheme.colorScheme.background
+                if (!view.isInEditMode) {
+                    SideEffect {
+                        window.setBackgroundDrawable(ColorDrawable(bgColor.toArgb()))
+                        WindowCompat.getInsetsController(window, view).apply {
+                            isAppearanceLightStatusBars = !isDark
+                            isAppearanceLightNavigationBars = !isDark
+                        }
+                    }
+                }
+                MainAppRoot(state = state)
             }
         }
     }
@@ -121,8 +144,7 @@ class MainActivity : ComponentActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun MainAppRoot() {
-        val state by viewModel.uiState.collectAsStateWithLifecycle()
+    private fun MainAppRoot(state: MainUiState) {
         val snackbarHostState = remember { SnackbarHostState() }
 
         LaunchedEffect(state.toastMessage) {
@@ -132,11 +154,10 @@ class MainActivity : ComponentActivity() {
         }
 
         Scaffold(
-            containerColor = MatteObsidianColors.VoidBg,
+            containerColor = MaterialTheme.colorScheme.background,
+            contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(snackbarHostState) },
-            modifier = Modifier
-                .fillMaxSize()
-                .safeDrawingPadding(),
+            modifier = Modifier.fillMaxSize(),
         ) { innerPadding ->
             Box(
                 modifier = Modifier
@@ -222,7 +243,10 @@ class MainActivity : ComponentActivity() {
                 if (state.logConsoleOpen) {
                     ModalBottomSheet(
                         onDismissRequest = { viewModel.setLogConsoleOpen(false) },
-                        containerColor = MatteObsidianColors.CardSurface,
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        dragHandle = {
+                            BottomSheetDefaults.DragHandle(color = AppTheme.colors.outline)
+                        },
                     ) {
                         LogConsoleSheet(
                             logs = state.logs,

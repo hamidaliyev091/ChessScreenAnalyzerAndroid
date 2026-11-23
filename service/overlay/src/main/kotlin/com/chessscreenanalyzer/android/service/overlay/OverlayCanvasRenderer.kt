@@ -48,6 +48,7 @@ data class OverlayRenderState(
     val config: ChessConfig = ChessConfig(),
     val sentinelPoint: Pair<Int, Int>? = null,
     val overlayVisible: Boolean = true,
+    val isDarkTheme: Boolean = false,
 ) {
     val hasActiveGraphics: Boolean
         get() = overlayVisible && (
@@ -57,22 +58,25 @@ data class OverlayRenderState(
 }
 
 /**
- * Pure Matte-Obsidian Android `Canvas` renderer with 1:1 parity to desktop `src/overlay/renderer.py`,
+ * Pure Gruvbox-Material Android `Canvas` renderer with 1:1 parity to desktop `src/overlay/renderer.py`,
  * using hollow corner brackets + thin outlines on origin/target squares so >70% of every tile
  * remains clear for zero-strobing `FrameChangeDetector` monitoring.
  */
 object OverlayCanvasRenderer {
 
-    val EMERALD_RGB = Triple(16, 185, 129)
-    val SKY_RGB = Triple(56, 189, 248)
-    val VIOLET_RGB = Triple(167, 139, 250)
-    val AMBER_RGB = Triple(245, 158, 11)
-    val CRIMSON_RGB = Triple(244, 63, 94)
+    val TERRACOTTA_RGB = Triple(195, 94, 10)
+    val OLIVE_RGB = Triple(91, 122, 44)
+    val TEAL_RGB = Triple(61, 110, 112)
+    val AMBER_RGB = Triple(180, 113, 9)
+    val CRIMSON_RGB = Triple(184, 59, 42)
 
-    val TEXT_PRIMARY = Color.argb(245, 238, 242, 246)
-    val SURFACE_DARK = Color.argb(232, 18, 22, 30)
-    val VOID_BG = Color.argb(232, 11, 13, 17)
-    val BORDER_SUBTLE = Color.argb(230, 43, 52, 69)
+    val LIGHT_TEXT = Color.argb(245, 79, 56, 41)
+    val LIGHT_SURFACE = Color.argb(238, 249, 245, 215)
+    val LIGHT_BORDER = Color.argb(235, 201, 189, 153)
+
+    val DARK_TEXT = Color.argb(245, 235, 219, 178)
+    val DARK_SURFACE = Color.argb(238, 50, 48, 47)
+    val DARK_BORDER = Color.argb(235, 90, 82, 76)
 
     /** Distinctive 4x4 sentinel pixel color (17, 186, 130) placed strictly outside boardRegion. */
     val SENTINEL_ARGB = Color.argb(255, 17, 186, 130)
@@ -265,13 +269,13 @@ object OverlayCanvasRenderer {
         }
 
         state.flashRect?.let { flash ->
-            drawFlashLockBorder(canvas, flash, state.flashLabel, displayBounds)
+            drawFlashLockBorder(canvas, flash, state.flashLabel, displayBounds, state.isDarkTheme)
         }
 
         val region = state.region
         if (region != null) {
             if (state.warningMessage != null) {
-                drawTrackingBanner(canvas, state.warningMessage, region, state.warningIsError)
+                drawTrackingBanner(canvas, state.warningMessage, region, state.warningIsError, state.isDarkTheme)
             } else if (state.fromSq != null && state.toSq != null &&
                 isValidSquare(state.fromSq) && isValidSquare(state.toSq)
             ) {
@@ -298,9 +302,9 @@ object OverlayCanvasRenderer {
                         orientation = state.orientation,
                         color = Color.argb(
                             min(240, max(120, alpha)),
-                            EMERALD_RGB.first,
-                            EMERALD_RGB.second,
-                            EMERALD_RGB.third,
+                            OLIVE_RGB.first,
+                            OLIVE_RGB.second,
+                            OLIVE_RGB.third,
                         ),
                     )
                 }
@@ -328,6 +332,7 @@ object OverlayCanvasRenderer {
                         region = region,
                         orientation = state.orientation,
                         bounds = displayBounds,
+                        isDarkTheme = state.isDarkTheme,
                     )
                 }
 
@@ -339,6 +344,7 @@ object OverlayCanvasRenderer {
                         region = region,
                         orientation = state.orientation,
                         bounds = displayBounds,
+                        isDarkTheme = state.isDarkTheme,
                     )
                 }
             }
@@ -438,9 +444,9 @@ object OverlayCanvasRenderer {
 
         for (m in ordered) {
             val rgb = when (m.rank) {
-                1 -> EMERALD_RGB
-                2 -> SKY_RGB
-                else -> VIOLET_RGB
+                1 -> TERRACOTTA_RGB
+                2 -> OLIVE_RGB
+                else -> TEAL_RGB
             }
             val (alpha, w) = when (m.rank) {
                 1 -> baseOpacity.coerceIn(40, 255) to max(4f, baseWidth)
@@ -481,7 +487,7 @@ object OverlayCanvasRenderer {
 
         val headSize = max(18f, width * 2.75f)
         val haloAlpha = min(175, (Color.alpha(color) * 0.85f).roundToInt())
-        val haloColor = Color.argb(haloAlpha, 11, 13, 17)
+        val haloColor = Color.argb(haloAlpha, 40, 32, 25)
 
         if (!dashed && !isKnightMove(fromSq, toSq)) {
             val path = buildTaperedStraightArrowPath(start, end, width, headSize)
@@ -654,6 +660,7 @@ object OverlayCanvasRenderer {
         region: ScreenRect,
         orientation: BoardOrientation,
         bounds: ScreenRect,
+        isDarkTheme: Boolean = false,
     ) {
         if (region.height < 40) return
         val barW = max(14f, min(26f, region.width * 0.022f))
@@ -677,7 +684,7 @@ object OverlayCanvasRenderer {
 
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.argb(238, 18, 22, 30)
+            color = if (isDarkTheme) Color.argb(240, 40, 40, 40) else Color.argb(240, 79, 56, 41)
         }
         canvas.drawRect(barRect, bgPaint)
 
@@ -689,7 +696,7 @@ object OverlayCanvasRenderer {
         }
         val whitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.argb(242, 238, 242, 246)
+            color = if (isDarkTheme) Color.argb(245, 235, 219, 178) else Color.argb(245, 255, 253, 242)
         }
         canvas.drawRect(whiteRect, whitePaint)
 
@@ -697,7 +704,7 @@ object OverlayCanvasRenderer {
         val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 1.5f
-            color = Color.argb(140, 100, 116, 139)
+            color = Color.argb(150, 146, 131, 116)
         }
         canvas.drawLine(barX + 2f, midY, barX + barW - 2f, midY, tickPaint)
         canvas.restore()
@@ -705,7 +712,7 @@ object OverlayCanvasRenderer {
         val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 1.5f
-            color = Color.argb(230, 45, 55, 72)
+            color = if (isDarkTheme) DARK_BORDER else LIGHT_BORDER
         }
         canvas.drawRoundRect(barRect, radius, radius, borderPaint)
     }
@@ -717,12 +724,13 @@ object OverlayCanvasRenderer {
         region: ScreenRect,
         orientation: BoardOrientation,
         bounds: ScreenRect,
+        isDarkTheme: Boolean = false,
     ) {
         val center = squareCenter(toSq, region, orientation)
         val sqSize = min(region.squareWidth, region.squareHeight)
         val textSize = max(24f, min(42f, sqSize * 0.30f))
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = TEXT_PRIMARY
+            color = if (isDarkTheme) DARK_TEXT else LIGHT_TEXT
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             this.textSize = textSize
         }
@@ -743,12 +751,12 @@ object OverlayCanvasRenderer {
         val pillRect = RectF(px, py, px + pillW, py + pillH)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = SURFACE_DARK
+            color = if (isDarkTheme) DARK_SURFACE else LIGHT_SURFACE
         }
         val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 1.5f
-            color = BORDER_SUBTLE
+            color = if (isDarkTheme) DARK_BORDER else LIGHT_BORDER
         }
         val radius = max(8f, pillH * 0.28f)
         canvas.drawRoundRect(pillRect, radius, radius, bgPaint)
@@ -763,15 +771,16 @@ object OverlayCanvasRenderer {
         text: String,
         region: ScreenRect,
         isError: Boolean,
+        isDarkTheme: Boolean = false,
     ) {
         val accent = if (isError) {
-            Color.argb(242, CRIMSON_RGB.first, CRIMSON_RGB.second, CRIMSON_RGB.third)
+            if (isDarkTheme) Color.argb(242, 234, 105, 98) else Color.argb(242, CRIMSON_RGB.first, CRIMSON_RGB.second, CRIMSON_RGB.third)
         } else {
-            Color.argb(242, AMBER_RGB.first, AMBER_RGB.second, AMBER_RGB.third)
+            if (isDarkTheme) Color.argb(242, 216, 166, 87) else Color.argb(242, AMBER_RGB.first, AMBER_RGB.second, AMBER_RGB.third)
         }
         val fontSize = max(24f, min(38f, region.width * 0.032f))
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = TEXT_PRIMARY
+            color = if (isDarkTheme) DARK_TEXT else LIGHT_TEXT
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             textSize = fontSize
         }
@@ -786,7 +795,7 @@ object OverlayCanvasRenderer {
 
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = VOID_BG
+            color = if (isDarkTheme) DARK_SURFACE else LIGHT_SURFACE
         }
         val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -824,6 +833,7 @@ object OverlayCanvasRenderer {
         flashRect: ScreenRect,
         label: String,
         bounds: ScreenRect,
+        isDarkTheme: Boolean = false,
     ) {
         val rect = RectF(
             flashRect.left.toFloat(),
@@ -831,14 +841,15 @@ object OverlayCanvasRenderer {
             flashRect.right.toFloat(),
             flashRect.bottom.toFloat(),
         )
+        val oliveMain = if (isDarkTheme) Triple(169, 182, 101) else OLIVE_RGB
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.argb(18, 16, 185, 129)
+            color = Color.argb(18, oliveMain.first, oliveMain.second, oliveMain.third)
         }
         val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 4f
-            color = Color.argb(235, 16, 185, 129)
+            color = Color.argb(235, oliveMain.first, oliveMain.second, oliveMain.third)
         }
         canvas.drawRect(rect, fillPaint)
         canvas.drawRect(rect, borderPaint)
@@ -848,7 +859,7 @@ object OverlayCanvasRenderer {
             style = Paint.Style.STROKE
             strokeWidth = 7f
             strokeCap = Paint.Cap.ROUND
-            color = Color.argb(255, 52, 211, 153)
+            color = Color.argb(255, oliveMain.first, oliveMain.second, oliveMain.third)
         }
         val corners = Path().apply {
             moveTo(rect.left, rect.top + arm); lineTo(rect.left, rect.top); lineTo(rect.left + arm, rect.top)
@@ -861,7 +872,7 @@ object OverlayCanvasRenderer {
         val effectiveLabel = label.ifBlank { "Board Locked · ${flashRect.width}×${flashRect.height} px" }
         val fontSize = max(24f, min(34f, min(rect.width(), rect.height()) * 0.032f))
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(255, 52, 211, 153)
+            color = if (isDarkTheme) DARK_TEXT else LIGHT_TEXT
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             textSize = fontSize
         }
@@ -880,7 +891,7 @@ object OverlayCanvasRenderer {
             10f,
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
-                color = VOID_BG
+                color = if (isDarkTheme) DARK_SURFACE else LIGHT_SURFACE
             },
         )
         canvas.drawRoundRect(
@@ -890,7 +901,7 @@ object OverlayCanvasRenderer {
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
                 strokeWidth = 2f
-                color = Color.argb(220, 16, 185, 129)
+                color = Color.argb(230, oliveMain.first, oliveMain.second, oliveMain.third)
             },
         )
         val fm = textPaint.fontMetrics

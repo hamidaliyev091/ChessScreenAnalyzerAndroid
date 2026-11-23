@@ -36,14 +36,15 @@ data class HudActionCallbacks(
 data class HudProbeTarget(
     val sampleX: Int,
     val sampleY: Int,
-    val expectedBgRed: Int = 18,
-    val expectedBgGreen: Int = 22,
-    val expectedBgBlue: Int = 30,
+    val expectedBgRed: Int = 249,
+    val expectedBgGreen: Int = 245,
+    val expectedBgBlue: Int = 215,
 )
 
 /**
- * Touchable Matte-Obsidian `TYPE_APPLICATION_OVERLAY` floating HUD pill (`#12161E` / `#2B3445`).
- * Collapses to `+1.4` + state dot, expands to `[Start/Pause] [Detect] [Arm] [Side] [STOP]`,
+ * Touchable Gruvbox-Material `TYPE_APPLICATION_OVERLAY` floating HUD pill
+ * (warm parchment `#F9F5D7` Light default / `#32302F` Dark companion).
+ * Collapses to `+1.4` + state dot, expands to `[Start/Pause] [Detect] [Region] [Arm] [Side] [STOP] [✕]`,
  * enforces `systemGestureExclusionRects < 200 dp`, and auto-repositions outside `boardRegion`.
  */
 @SuppressLint("ViewConstructor")
@@ -53,18 +54,20 @@ class FloatingHudPillView(
     private var displayBounds: ScreenRect,
     private var layoutParams: WindowManager.LayoutParams,
     private var callbacks: HudActionCallbacks = HudActionCallbacks(),
+    initialDarkTheme: Boolean = false,
 ) : LinearLayout(context) {
 
     var isExpanded: Boolean = false
         private set
 
+    private var isDarkTheme: Boolean = initialDarkTheme
     private var lockedBoardRegion: ScreenRect? = null
     private var currentState: MachineState = MachineState.IDLE
     private var currentPaused: Boolean = false
     private var currentArmed: Boolean = false
     private var currentOrientation: BoardOrientation = BoardOrientation.AUTO
     private var currentEvalText: String = "0.0"
-    private var currentDotColor: Int = COLOR_EMERALD
+    private var currentDotColor: Int = if (initialDarkTheme) DARK_PALETTE.positive else LIGHT_PALETTE.positive
     private var currentGameOverReason: GameOverReason = GameOverReason.NONE
     private var disarmAlertActive: Boolean = false
     private var disarmAlertText: String? = null
@@ -94,6 +97,7 @@ class FloatingHudPillView(
     private var dragging = false
 
     init {
+        val initPalette = activePalette()
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         val padH = dp(10f)
@@ -103,15 +107,15 @@ class FloatingHudPillView(
         pillBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(20f).toFloat()
-            setColor(COLOR_BG_PILL)
-            setStroke(dp(1f), COLOR_BORDER)
+            setColor(initPalette.pillBg)
+            setStroke(dp(1.5f), initPalette.border)
         }
         background = pillBg
-        elevation = dp(6f).toFloat()
+        elevation = dp(4f).toFloat()
 
         statusDotDrawable = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(COLOR_EMERALD)
+            setColor(initPalette.positive)
         }
         val dotSize = dp(9f)
         statusDot = View(context).apply {
@@ -124,7 +128,7 @@ class FloatingHudPillView(
 
         evalLabel = TextView(context).apply {
             text = currentEvalText
-            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextColor(initPalette.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setSingleLine(true)
@@ -133,7 +137,7 @@ class FloatingHudPillView(
 
         chevronLabel = TextView(context).apply {
             text = "  ▾"
-            setTextColor(COLOR_TEXT_SECONDARY)
+            setTextColor(initPalette.textSecondary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setSingleLine(true)
         }
@@ -148,7 +152,7 @@ class FloatingHudPillView(
             }
         }
 
-        startPauseBtn = makeActionChip("Pause", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+        startPauseBtn = makeActionChip("Pause", initPalette.chipBg, initPalette.textPrimary, initPalette.chipBorder) {
             if (disarmAlertActive) {
                 disarmAlertActive = false
                 disarmAlertText = null
@@ -156,7 +160,7 @@ class FloatingHudPillView(
             }
             callbacks.onTogglePause()
         }
-        autoDetectBtn = makeActionChip("Detect", COLOR_CHIP_BG, COLOR_SKY) {
+        autoDetectBtn = makeActionChip("Detect", initPalette.chipBg, initPalette.accent, initPalette.chipBorder) {
             callbacks.onAutoDetect()
         }.apply {
             setOnLongClickListener {
@@ -165,11 +169,11 @@ class FloatingHudPillView(
                 true
             }
         }
-        regionBtn = makeActionChip("Region", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+        regionBtn = makeActionChip("Region", initPalette.chipBg, initPalette.textPrimary, initPalette.chipBorder) {
             setExpanded(false)
             callbacks.onSelectRegion()
         }
-        armBtn = makeActionChip("Arm", COLOR_CHIP_BG, COLOR_TEXT_SECONDARY) {
+        armBtn = makeActionChip("Arm", initPalette.chipBg, initPalette.textSecondary, initPalette.chipBorder) {
             if (disarmAlertActive) {
                 disarmAlertActive = false
                 disarmAlertText = null
@@ -177,14 +181,14 @@ class FloatingHudPillView(
             }
             callbacks.onToggleArm()
         }
-        sideBtn = makeActionChip("Auto", COLOR_CHIP_BG, COLOR_TEXT_PRIMARY) {
+        sideBtn = makeActionChip("Auto", initPalette.chipBg, initPalette.textPrimary, initPalette.chipBorder) {
             callbacks.onCycleOrientation()
         }
-        stopBtn = makeActionChip("STOP", COLOR_STOP_BG, COLOR_CRIMSON_SOFT) {
+        stopBtn = makeActionChip("STOP", initPalette.stopBg, initPalette.stopText, initPalette.crimson) {
             callbacks.onStopCapture()
             callbacks.onEmergencyStop()
         }
-        closeBtn = makeActionChip("✕", COLOR_STOP_BG, COLOR_CRIMSON_SOFT) {
+        closeBtn = makeActionChip("✕", initPalette.stopBg, initPalette.stopText, initPalette.crimson) {
             callbacks.onCloseAll()
         }
 
@@ -201,6 +205,12 @@ class FloatingHudPillView(
             applyGestureExclusionRects()
             repositionOutsideBoardIfNeeded()
         }
+        refreshVisuals()
+    }
+
+    fun setDarkTheme(dark: Boolean) {
+        if (isDarkTheme == dark) return
+        isDarkTheme = dark
         refreshVisuals()
     }
 
@@ -267,10 +277,16 @@ class FloatingHudPillView(
         if (!isAttachedToWindow || visibility != VISIBLE || width < 16 || height < 16) return null
         val loc = IntArray(2)
         getLocationOnScreen(loc)
-        // Sample inside the dark pill surface slightly below top-left corner away from text glyphs
+        val p = activePalette()
         val sx = (loc[0] + width / 2).coerceIn(displayBounds.left, displayBounds.right - 1)
         val sy = (loc[1] + dp(3f)).coerceIn(displayBounds.top, displayBounds.bottom - 1)
-        return HudProbeTarget(sampleX = sx, sampleY = sy)
+        return HudProbeTarget(
+            sampleX = sx,
+            sampleY = sy,
+            expectedBgRed = Color.red(p.pillBg),
+            expectedBgGreen = Color.green(p.pillBg),
+            expectedBgBlue = Color.blue(p.pillBg),
+        )
     }
 
     /** Returns the on-screen bounds and solid color of the HUD status dot for Single-App capture probing. */
@@ -363,10 +379,14 @@ class FloatingHudPillView(
         return false
     }
 
+    private fun activePalette(): HudPalette = if (isDarkTheme) DARK_PALETTE else LIGHT_PALETTE
+
     private fun refreshVisuals() {
+        val p = activePalette()
         val isPausedOrAlert = currentPaused || currentState == MachineState.PAUSED || disarmAlertActive
         val isGameOver = currentGameOverReason != GameOverReason.NONE && !disarmAlertActive
         val effectivelyArmed = currentArmed && !isPausedOrAlert && !isGameOver
+
         evalLabel.text = when {
             disarmAlertActive -> disarmAlertText ?: "⚠ PAUSED"
             isGameOver -> "Game Over"
@@ -374,44 +394,72 @@ class FloatingHudPillView(
         }
         evalLabel.setTextColor(
             when {
-                disarmAlertActive -> COLOR_AMBER
-                isGameOver -> COLOR_SLATE_LABEL
-                else -> COLOR_TEXT_PRIMARY
+                disarmAlertActive -> p.amber
+                isGameOver -> p.gameOverText
+                else -> p.textPrimary
             },
         )
+        chevronLabel.setTextColor(p.textSecondary)
+
         val dotColor = when {
-            disarmAlertActive -> COLOR_AMBER
-            isGameOver -> COLOR_TEXT_SECONDARY
-            effectivelyArmed -> COLOR_CRIMSON
-            currentPaused || currentState == MachineState.PAUSED -> COLOR_MUTED
-            currentState == MachineState.CALIBRATE || currentState == MachineState.REGION_SELECT -> COLOR_AMBER
-            currentState == MachineState.ANALYZING || currentState == MachineState.DETECTED_MOVE -> COLOR_SKY
-            else -> COLOR_EMERALD
+            disarmAlertActive -> p.amber
+            isGameOver -> p.gameOverDot
+            effectivelyArmed -> p.crimson
+            currentPaused || currentState == MachineState.PAUSED -> p.muted
+            currentState == MachineState.CALIBRATE || currentState == MachineState.REGION_SELECT -> p.amber
+            currentState == MachineState.ANALYZING || currentState == MachineState.DETECTED_MOVE -> p.accent
+            else -> p.positive
         }
         currentDotColor = dotColor
         statusDotDrawable.setColor(dotColor)
+
+        pillBg.setColor(p.pillBg)
         pillBg.setStroke(
             dp(1.5f),
             when {
-                disarmAlertActive -> COLOR_AMBER
-                isGameOver -> COLOR_MUTED
-                effectivelyArmed -> COLOR_CRIMSON
-                else -> COLOR_BORDER
+                disarmAlertActive -> p.amber
+                isGameOver -> p.muted
+                effectivelyArmed -> p.crimson
+                else -> p.border
             },
         )
 
         startPauseBtn.text = if (isPausedOrAlert) "Resume" else "Pause"
-        startPauseBtn.setTextColor(if (isPausedOrAlert) COLOR_EMERALD else COLOR_TEXT_PRIMARY)
+        startPauseBtn.setTextColor(if (isPausedOrAlert) p.positive else p.textPrimary)
+        styleChip(startPauseBtn, p.chipBg, p.chipBorder)
 
-        armBtn.text = if (effectivelyArmed) "ARMED" else "Arm"
-        armBtn.setTextColor(if (effectivelyArmed) Color.WHITE else COLOR_TEXT_SECONDARY)
-        (armBtn.background as? GradientDrawable)?.setColor(if (effectivelyArmed) COLOR_CRIMSON_DARK else COLOR_CHIP_BG)
+        autoDetectBtn.setTextColor(p.accent)
+        styleChip(autoDetectBtn, p.chipBg, p.chipBorder)
+
+        regionBtn.setTextColor(p.textPrimary)
+        styleChip(regionBtn, p.chipBg, p.chipBorder)
 
         sideBtn.text = when (currentOrientation) {
             BoardOrientation.AUTO -> "Auto"
             BoardOrientation.WHITE_BOTTOM -> "White"
             BoardOrientation.BLACK_BOTTOM -> "Black"
         }
+        sideBtn.setTextColor(p.textPrimary)
+        styleChip(sideBtn, p.chipBg, p.chipBorder)
+
+        armBtn.text = if (effectivelyArmed) "ARMED" else "Arm"
+        armBtn.setTextColor(if (effectivelyArmed) p.armedText else p.textSecondary)
+        styleChip(
+            armBtn,
+            if (effectivelyArmed) p.crimsonFill else p.chipBg,
+            if (effectivelyArmed) p.crimsonFill else p.chipBorder,
+        )
+
+        stopBtn.setTextColor(p.stopText)
+        styleChip(stopBtn, p.stopBg, p.crimson)
+        closeBtn.setTextColor(p.stopText)
+        styleChip(closeBtn, p.stopBg, p.crimson)
+    }
+
+    private fun styleChip(view: TextView, bgColor: Int, borderColor: Int) {
+        val bg = view.background as? GradientDrawable ?: return
+        bg.setColor(bgColor)
+        bg.setStroke(dp(1f), borderColor)
     }
 
     private fun applyGestureExclusionRects() {
@@ -469,13 +517,14 @@ class FloatingHudPillView(
         label: String,
         bgColor: Int,
         fgColor: Int,
+        borderColor: Int,
         onClick: () -> Unit,
     ): TextView {
         val bg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(8f).toFloat()
             setColor(bgColor)
-            setStroke(dp(1f), COLOR_BORDER)
+            setStroke(dp(1f), borderColor)
         }
         return TextView(context).apply {
             text = label
@@ -494,23 +543,77 @@ class FloatingHudPillView(
 
     private fun dp(dp: Float): Int = OverlayWindowManager.dpToPx(context, dp)
 
+    private data class HudPalette(
+        val pillBg: Int,
+        val chipBg: Int,
+        val chipBorder: Int,
+        val border: Int,
+        val textPrimary: Int,
+        val textSecondary: Int,
+        val gameOverText: Int,
+        val gameOverDot: Int,
+        val positive: Int,
+        val accent: Int,
+        val amber: Int,
+        val muted: Int,
+        val crimson: Int,
+        val crimsonFill: Int,
+        val armedText: Int,
+        val stopBg: Int,
+        val stopText: Int,
+    )
+
     companion object {
         const val MAX_GESTURE_EXCLUSION_DP = 180f
 
-        private val COLOR_BG_PILL = Color.argb(242, 18, 22, 30)
-        private val COLOR_CHIP_BG = Color.argb(255, 30, 36, 48)
-        private val COLOR_BORDER = Color.argb(255, 43, 52, 69)
-        private val COLOR_TEXT_PRIMARY = Color.rgb(238, 242, 246)
-        private val COLOR_TEXT_SECONDARY = Color.rgb(148, 163, 184)
-        private val COLOR_SLATE_LABEL = Color.rgb(203, 213, 225)
-        private val COLOR_EMERALD = Color.rgb(16, 185, 129)
-        private val COLOR_SKY = Color.rgb(56, 189, 248)
-        private val COLOR_AMBER = Color.rgb(245, 158, 11)
-        private val COLOR_MUTED = Color.rgb(100, 116, 139)
-        private val COLOR_CRIMSON = Color.rgb(244, 63, 94)
-        private val COLOR_CRIMSON_DARK = Color.rgb(225, 29, 72)
-        private val COLOR_CRIMSON_SOFT = Color.rgb(253, 164, 175)
-        private val COLOR_STOP_BG = Color.rgb(36, 18, 23)
+        private val LIGHT_PALETTE = HudPalette(
+            pillBg = Color.argb(242, 249, 245, 215),
+            chipBg = Color.rgb(239, 231, 199),
+            chipBorder = Color.rgb(220, 211, 178),
+            border = Color.rgb(201, 189, 153),
+            textPrimary = Color.rgb(79, 56, 41),
+            textSecondary = Color.rgb(111, 93, 75),
+            gameOverText = Color.rgb(124, 111, 100),
+            gameOverDot = Color.rgb(146, 131, 116),
+            positive = Color.rgb(91, 122, 44),
+            accent = Color.rgb(195, 94, 10),
+            amber = Color.rgb(180, 113, 9),
+            muted = Color.rgb(138, 122, 104),
+            crimson = Color.rgb(184, 59, 42),
+            crimsonFill = Color.rgb(184, 59, 42),
+            armedText = Color.rgb(255, 253, 242),
+            stopBg = Color.rgb(245, 221, 214),
+            stopText = Color.rgb(184, 59, 42),
+        )
+
+        private val DARK_PALETTE = HudPalette(
+            pillBg = Color.argb(242, 50, 48, 47),
+            chipBg = Color.rgb(60, 56, 54),
+            chipBorder = Color.rgb(69, 64, 61),
+            border = Color.rgb(90, 82, 76),
+            textPrimary = Color.rgb(235, 219, 178),
+            textSecondary = Color.rgb(168, 153, 132),
+            gameOverText = Color.rgb(168, 153, 132),
+            gameOverDot = Color.rgb(146, 131, 116),
+            positive = Color.rgb(169, 182, 101),
+            accent = Color.rgb(231, 138, 78),
+            amber = Color.rgb(216, 166, 87),
+            muted = Color.rgb(146, 131, 116),
+            crimson = Color.rgb(234, 105, 98),
+            crimsonFill = Color.rgb(234, 105, 98),
+            armedText = Color.rgb(40, 40, 40),
+            stopBg = Color.rgb(62, 41, 40),
+            stopText = Color.rgb(234, 105, 98),
+        )
+
+        val LIGHT_TEXT_PRIMARY: Int get() = LIGHT_PALETTE.textPrimary
+        val LIGHT_POSITIVE: Int get() = LIGHT_PALETTE.positive
+        val LIGHT_AMBER: Int get() = LIGHT_PALETTE.amber
+        val LIGHT_CRIMSON: Int get() = LIGHT_PALETTE.crimson
+        val LIGHT_GAME_OVER_TEXT: Int get() = LIGHT_PALETTE.gameOverText
+        val LIGHT_GAME_OVER_DOT: Int get() = LIGHT_PALETTE.gameOverDot
+        val DARK_TEXT_PRIMARY: Int get() = DARK_PALETTE.textPrimary
+        val DARK_POSITIVE: Int get() = DARK_PALETTE.positive
 
         fun formatCompactEval(rawEval: String, paused: Boolean, state: MachineState): String {
             if (paused || state == MachineState.PAUSED) return "PAUSE"
@@ -549,7 +652,6 @@ class FloatingHudPillView(
                 return cx to cy
             }
 
-            // Candidate positions: above board, below board, left of board, right of board
             val candidates = listOf(
                 cx to (boardRegion.top - pillHeight - marginPx),
                 cx to (boardRegion.bottom + marginPx),
@@ -565,7 +667,6 @@ class FloatingHudPillView(
                 }
             }
 
-            // Fallback: top edge of screen if board fills height, or bottom edge
             val topY = minY
             if (topY + pillHeight <= boardRegion.top) {
                 return cx to topY
