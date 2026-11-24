@@ -240,6 +240,7 @@ object OverlayWindowManager {
         params: WindowManager.LayoutParams,
         secure: Boolean,
         context: android.content.Context? = null,
+        isAddedToWindowManager: Boolean = view.isAttachedToWindow,
     ) {
         val currentSecure = (params.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
         val alphaChanged = if (params.type == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) {
@@ -260,8 +261,16 @@ object OverlayWindowManager {
         } else {
             params.flags and WindowManager.LayoutParams.FLAG_SECURE.inv()
         }
-        if (view.isAttachedToWindow) {
+        if (isAddedToWindowManager || view.isAttachedToWindow) {
             runCatching { windowManager.updateViewLayout(view, params) }
+                .onFailure { t ->
+                    runCatching {
+                        android.util.Log.w(
+                            "ChessScreenAnalyzer",
+                            "updateFlagSecure updateViewLayout failed (${t.javaClass.simpleName}: ${t.message})",
+                        )
+                    }
+                }
         }
     }
 

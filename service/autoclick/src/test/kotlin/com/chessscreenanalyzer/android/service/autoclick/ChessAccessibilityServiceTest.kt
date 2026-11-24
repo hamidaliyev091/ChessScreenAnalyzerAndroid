@@ -219,6 +219,26 @@ class ChessAccessibilityServiceTest {
         assertNull(AccessibilityBridge.activeOverlayWindowManager())
     }
 
+    @Test
+    fun beforeDetachListenerFiresSynchronouslyWhileServiceWindowManagerIsStillLive() {
+        val controller = Robolectric.buildService(ChessAccessibilityService::class.java).create()
+        val service = controller.get()
+        AccessibilityBridge.attach(service)
+
+        var invoked = false
+        var wmAvailableDuringCallback = false
+        val handle = AccessibilityBridge.addBeforeDetachListener {
+            invoked = true
+            wmAvailableDuringCallback = AccessibilityBridge.activeOverlayWindowManager() != null
+        }
+
+        controller.destroy()
+        assertTrue(invoked)
+        assertTrue(wmAvailableDuringCallback)
+        assertNull(AccessibilityBridge.activeOverlayWindowManager())
+        handle.close()
+    }
+
     private fun windowChangedEvent(packageName: String): AccessibilityEvent =
         AccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
             this.packageName = packageName

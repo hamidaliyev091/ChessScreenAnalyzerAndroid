@@ -953,8 +953,10 @@ class AnalysisStateMachine(
         if (isTransientForegroundPackage(pkg)) {
             return
         }
-        val pkgChanged = lastProcessedForegroundPackage != pkg
+        val prevPkg = lastProcessedForegroundPackage
+        val pkgChanged = prevPkg != pkg
         var clearedBlocked = false
+        var clearedSwitchOverlay = false
         if (pkgChanged) {
             lastProcessedForegroundPackage = pkg
             transientIgnoreUntilMs = monotonicNowMs() + transientCooldownMs
@@ -962,6 +964,13 @@ class AnalysisStateMachine(
             pendingCount = 0
             frameSource?.invalidateCachedFrame()
             clearedBlocked = clearCaptureBlockedWarning(_boardRegion.value, clearStatusTo = "App switched — ready")
+            if (prevPkg != null && (overlayVisible || currentState == MachineState.SHOWING_OVERLAY)) {
+                clearOverlay()
+                clearedSwitchOverlay = true
+                if (currentState == MachineState.SHOWING_OVERLAY) {
+                    transitionTo(MachineState.IDLE)
+                }
+            }
         }
         val shouldDisarm: Boolean
         synchronized(safetyLock) {
@@ -985,7 +994,7 @@ class AnalysisStateMachine(
         }
         if (shouldDisarm) {
             handleForceAppSwitchDisarm(pkg)
-        } else if (clearedBlocked) {
+        } else if (clearedBlocked || clearedSwitchOverlay) {
             emitTelemetry(force = true)
         }
     }
@@ -996,13 +1005,17 @@ class AnalysisStateMachine(
             frameSource?.invalidateCachedFrame()
         }
         clearCaptureBlockedWarning(_boardRegion.value)
+        clearOverlay()
         autoclickArmed = false
         executeOnAnalysisReady = false
         synchronized(safetyLock) { armedTargetPackage = null }
         moveDispatcher?.emergencyAbort()
         moveDispatcher?.setArmed(false)
         reportStatus("App switched ($pkg) — autoclick disarmed")
-        if (currentState == MachineState.CLICKING || currentState == MachineState.VERIFYING) {
+        if (currentState == MachineState.CLICKING ||
+            currentState == MachineState.VERIFYING ||
+            currentState == MachineState.SHOWING_OVERLAY
+        ) {
             transitionTo(MachineState.IDLE)
         }
         emitTelemetry(force = true)

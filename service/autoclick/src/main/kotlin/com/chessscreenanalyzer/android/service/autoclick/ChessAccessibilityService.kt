@@ -32,6 +32,7 @@ object AccessibilityBridge {
     val inferredAppProfile: StateFlow<PromotionProfile?> = _inferredAppProfile.asStateFlow()
 
     private val appSwitchCallbacks = CopyOnWriteArrayList<(String?) -> Unit>()
+    private val beforeDetachListeners = CopyOnWriteArrayList<() -> Unit>()
 
     @Volatile
     private var activeService: ChessAccessibilityService? = null
@@ -56,6 +57,11 @@ object AccessibilityBridge {
         activeService?.getSystemService(WindowManager::class.java)
     }.getOrNull()
 
+    fun addBeforeDetachListener(listener: () -> Unit): AutoCloseable {
+        beforeDetachListeners.add(listener)
+        return AutoCloseable { beforeDetachListeners.remove(listener) }
+    }
+
     internal fun attach(service: ChessAccessibilityService) {
         activeService = service
         _isConnected.value = true
@@ -66,6 +72,9 @@ object AccessibilityBridge {
 
     internal fun detach(service: ChessAccessibilityService) {
         if (activeService === service) {
+            for (listener in beforeDetachListeners) {
+                runCatching { listener() }
+            }
             activeService = null
             _isConnected.value = false
             runCatching {
@@ -169,6 +178,7 @@ object AccessibilityBridge {
         _foregroundPackage.value = null
         _inferredAppProfile.value = null
         appSwitchCallbacks.clear()
+        beforeDetachListeners.clear()
     }
 }
 

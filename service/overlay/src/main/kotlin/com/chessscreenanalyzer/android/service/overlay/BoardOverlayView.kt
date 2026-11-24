@@ -31,6 +31,9 @@ class BoardOverlayView(
     var lastOriginOffset: Pair<Int, Int> = 0 to 0
         private set
 
+    var invalidateCountForTest: Int = 0
+        private set
+
     private var currentSecure: Boolean = initialSecure
 
     init {
@@ -48,6 +51,9 @@ class BoardOverlayView(
 
     fun updateState(newState: OverlayRenderState) {
         renderState = newState
+        if (newState.hasActiveGraphics && visibility == GONE) {
+            visibility = VISIBLE
+        }
         renderNow()
     }
 
@@ -67,6 +73,7 @@ class BoardOverlayView(
     }
 
     fun renderNow() {
+        invalidateCountForTest++
         if (Looper.myLooper() == Looper.getMainLooper()) {
             invalidate()
         } else {

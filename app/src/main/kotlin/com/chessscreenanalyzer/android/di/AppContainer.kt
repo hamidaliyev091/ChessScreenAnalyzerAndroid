@@ -166,6 +166,9 @@ class AppContainer(context: Context) {
         )
 
         observeStreams()
+        AccessibilityBridge.addBeforeDetachListener {
+            overlayCoordinator.onTrustedOverlayDisconnecting()
+        }
         appScope.launch {
             prepareModels()
         }
@@ -218,6 +221,9 @@ class AppContainer(context: Context) {
 
     fun setAppInForeground(inForeground: Boolean) {
         appInForeground = inForeground
+        if (inForeground) {
+            overlayCoordinator.clearOverlay()
+        }
         if (::stateMachine.isInitialized) {
             stateMachine.setOwnAppForeground(inForeground)
         }
@@ -253,8 +259,7 @@ class AppContainer(context: Context) {
         runCatching { appContext.stopService(Intent(appContext, CaptureForegroundService::class.java)) }
         appContext.getSystemService(NotificationManager::class.java)?.cancel(CaptureForegroundService.NOTIFICATION_ID)
         singleAppProbeDoneForSession = false
-        overlayCoordinator.clearOverlay()
-        overlayCoordinator.hideHudPill()
+        overlayCoordinator.hideAll()
     }
 
     fun shutdownAll() {
@@ -330,6 +335,7 @@ class AppContainer(context: Context) {
                         }
                     } else {
                         singleAppProbeDoneForSession = false
+                        overlayCoordinator.clearOverlay()
                         syncHudPillVisibility()
                     }
                 }

@@ -663,9 +663,10 @@ class OverlayCoordinatorAndHudTest {
         val context = ApplicationProvider.getApplicationContext<Application>()
         val realWm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val appWm = TrackingWindowManager(realWm)
-        val failingTrustedWm = TrackingWindowManager(realWm) {
-            WindowManager.BadTokenException("stale accessibility token")
-        }
+        val failingTrustedWm = TrackingWindowManager(
+            delegate = realWm,
+            throwOnAdd = { WindowManager.BadTokenException("stale accessibility token") },
+        )
 
         val coordinator = OverlayCoordinator(
             context = context,
@@ -758,9 +759,197 @@ class OverlayCoordinatorAndHudTest {
         assertTrue(appParams.alpha <= OverlayTouchSafety.DEFAULT_PASSTHROUGH_ALPHA + 0.0001f)
     }
 
+    @Test
+    fun `OverlayCoordinator avoids duplicate windows on same-frame showBestMove plus setOverlayVisible and redraws every move`() {
+        org.robolectric.shadows.ShadowSettings.setCanDrawOverlays(true)
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val realWm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val appWm = TrackingWindowManager(realWm)
+        val trustedWm = TrackingWindowManager(realWm)
+
+        val coordinator = OverlayCoordinator(
+            context = context,
+            windowManager = appWm,
+            canDrawOverlaysProvider = { true },
+            trustedWindowManagerProvider = { trustedWm },
+        )
+
+        val board = ScreenRect(0, 747, 1440, 1440)
+        // Fire showBestMove + setOverlayVisible(true) back-to-back BEFORE main looper idles (same-frame race!)
+        coordinator.showBestMove(
+            fromSq = "g8",
+            toSq = "f6",
+            region = board,
+            result = AnalysisResult(
+                fen = "rnbqkb1r/pppppppp/8/8/8/5N2/PPPPPPPP/RNBQKB1R b KQkq - 0 1",
+                lines = listOf(AnalysisLine(multipv = 1, move = "g8f6", scoreWhiteCp = 21)),
+            ),
+            orientation = BoardOrientation.BLACK_BOTTOM,
+        )
+        coordinator.setOverlayVisible(true)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals("Must attach only a single TYPE_ACCESSIBILITY_OVERLAY window", 1, trustedWm.addCount)
+        assertEquals(0, appWm.addCount)
+        assertEquals(1, coordinator.getAttachedBoardWindowCountForTest())
+        val view = coordinator.getBoardOverlayViewForTest()!!
+        val trustedLp = coordinator.getBoardOverlayLayoutParamsForTest()!!
+        assertEquals(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, trustedLp.type)
+        assertEquals(coordinator.getCurrentDisplayBounds().width, trustedLp.width)
+        assertEquals(coordinator.getCurrentDisplayBounds().height, trustedLp.height)
+        assertEquals("g8", view.renderState.fromSq)
+        assertEquals("f6", view.renderState.toSq)
+        assertEquals("+0.21", view.renderState.evalText)
+        val inv1 = view.invalidateCountForTest
+
+        // Move 2
+        coordinator.showBestMove(
+            fromSq = "d7",
+            toSq = "d5",
+            region = board,
+            result = AnalysisResult(
+                fen = "rnbqkb1r/pppppppp/5n2/8/3P4/5N2/PPP1PPPP/RNBQKB1R b KQkq - 0 2",
+                lines = listOf(AnalysisLine(multipv = 1, move = "d7d5", scoreWhiteCp = 12)),
+            ),
+            orientation = BoardOrientation.BLACK_BOTTOM,
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        val inv2 = view.invalidateCountForTest
+        assertTrue("Expected redraw on move 2 ($inv2 vs $inv1)", inv2 > inv1)
+        assertEquals("d7", view.renderState.fromSq)
+        assertEquals("d5", view.renderState.toSq)
+        assertEquals(1, trustedWm.addCount)
+
+        // Move 4 (-0.06)
+        coordinator.showBestMove(
+            fromSq = "b8",
+            toSq = "c6",
+            region = board,
+            result = AnalysisResult(
+                fen = "rnbqkb1r/ppp1pppp/8/3p4/3Pn2B/5N2/PPP1PPPP/RN1QKB1R b KQkq - 3 4",
+                lines = listOf(AnalysisLine(multipv = 1, move = "b8c6", scoreWhiteCp = -6)),
+            ),
+            orientation = BoardOrientation.BLACK_BOTTOM,
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        val inv4 = view.invalidateCountForTest
+        assertTrue("Expected redraw on move 4 ($inv4 vs $inv2)", inv4 > inv2)
+        assertEquals("b8", view.renderState.fromSq)
+        assertEquals("c6", view.renderState.toSq)
+        assertEquals("-0.06", view.renderState.evalText)
+        assertEquals(1, trustedWm.addCount)
+        assertEquals(1, coordinator.getAttachedBoardWindowCountForTest())
+
+        coordinator.destroy()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(0, coordinator.getAttachedBoardWindowCountForTest())
+    }
+
+    @Test
+    fun `OverlayCoordinator detaches via exact attaching WindowManager even after provider becomes null or changes`() {
+        org.robolectric.shadows.ShadowSettings.setCanDrawOverlays(true)
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val realWm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val appWm = TrackingWindowManager(realWm)
+        val trustedWm1 = TrackingWindowManager(realWm)
+        val trustedWm2 = TrackingWindowManager(realWm)
+        var currentTrusted: WindowManager? = trustedWm1
+
+        val coordinator = OverlayCoordinator(
+            context = context,
+            windowManager = appWm,
+            canDrawOverlaysProvider = { true },
+            trustedWindowManagerProvider = { currentTrusted },
+        )
+
+        val board = ScreenRect(0, 747, 1440, 1440)
+        coordinator.showBestMove("e2", "e4", board, null, BoardOrientation.WHITE_BOTTOM)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, trustedWm1.addCount)
+        assertEquals(1, coordinator.getAttachedBoardWindowCountForTest())
+
+        // Provider turns null BEFORE clearOverlay() runs -> must still detach from trustedWm1!
+        currentTrusted = null
+        coordinator.clearOverlay()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, trustedWm1.removeCount)
+        assertEquals(0, appWm.removeCount)
+        assertEquals(0, coordinator.getAttachedBoardWindowCountForTest())
+        assertNull(coordinator.getBoardOverlayViewForTest())
+
+        // Re-attach with trustedWm1, then provider switches to trustedWm2 BEFORE clearOverlay() -> still removes from trustedWm1!
+        currentTrusted = trustedWm1
+        coordinator.showBestMove("d2", "d4", board, null, BoardOrientation.WHITE_BOTTOM)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(2, trustedWm1.addCount)
+
+        currentTrusted = trustedWm2
+        coordinator.clearOverlay()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(2, trustedWm1.removeCount)
+        assertEquals(0, trustedWm2.removeCount)
+        assertEquals(0, appWm.removeCount)
+        assertEquals(0, coordinator.getAttachedBoardWindowCountForTest())
+
+        coordinator.destroy()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    fun `OverlayCoordinator hideAll, onTrustedOverlayDisconnecting, and removeView fallback leave zero orphaned windows`() {
+        org.robolectric.shadows.ShadowSettings.setCanDrawOverlays(true)
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val realWm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val appWm = TrackingWindowManager(realWm)
+        val trustedWm = TrackingWindowManager(
+            delegate = realWm,
+            throwOnRemoveImmediate = { IllegalArgumentException("simulated removeViewImmediate failure") },
+        )
+
+        val coordinator = OverlayCoordinator(
+            context = context,
+            windowManager = appWm,
+            canDrawOverlaysProvider = { true },
+            trustedWindowManagerProvider = { trustedWm },
+        )
+
+        val board = ScreenRect(0, 747, 1440, 1440)
+        // 1. Disconnecting synchronously tears down pre-vsync trusted window & falls back to removeView
+        coordinator.showHudPill()
+        coordinator.showBestMove("g8", "f6", board, null, BoardOrientation.BLACK_BOTTOM)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        val firstView = coordinator.getBoardOverlayViewForTest()!!
+        assertEquals(1, trustedWm.addCount)
+        assertTrue(coordinator.hudVisible.value)
+
+        coordinator.onTrustedOverlayDisconnecting()
+        assertEquals(android.view.View.GONE, firstView.visibility)
+        assertEquals(1, trustedWm.removeCount)
+        assertEquals(0, coordinator.getAttachedBoardWindowCountForTest())
+        assertNull(coordinator.getBoardOverlayViewForTest())
+
+        // 2. hideAll() clears and removes both BoardOverlayView and FloatingHudPillView cleanly
+        coordinator.showBestMove("e2", "e4", board, null, BoardOrientation.WHITE_BOTTOM)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(2, trustedWm.addCount)
+
+        coordinator.hideAll()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(2, trustedWm.removeCount)
+        assertEquals(0, coordinator.getAttachedBoardWindowCountForTest())
+        assertNull(coordinator.getBoardOverlayViewForTest())
+        assertNull(coordinator.getHudPillViewForTest())
+        assertFalse(coordinator.hudVisible.value)
+        assertFalse(coordinator.getCurrentRenderState().hasActiveGraphics)
+
+        coordinator.destroy()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
     private class TrackingWindowManager(
         private val delegate: WindowManager,
         private val throwOnAdd: (() -> Throwable)? = null,
+        private val throwOnRemoveImmediate: (() -> Throwable)? = null,
     ) : WindowManager by delegate {
         var addAttemptCount = 0
         var addCount = 0
@@ -774,7 +963,13 @@ class OverlayCoordinatorAndHudTest {
         }
 
         override fun removeViewImmediate(view: android.view.View?) {
+            throwOnRemoveImmediate?.invoke()?.let { throw it }
             delegate.removeViewImmediate(view)
+            removeCount++
+        }
+
+        override fun removeView(view: android.view.View?) {
+            delegate.removeView(view)
             removeCount++
         }
     }
