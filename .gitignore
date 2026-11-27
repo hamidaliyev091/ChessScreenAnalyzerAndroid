@@ -29,3 +29,4 @@ captures/
 *.png
 !app/src/*/res/**/*.png
 !**/src/test/resources/**
+!docs/assets/*.png
